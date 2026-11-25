@@ -243,12 +243,13 @@ direction = "DISABLED"
 * `0x01` (`PING`)：连通性心跳探针。
 * `0x02` (`SET_CHANNEL_CFG`)：配置单通道启停、方向与速率 (payload_0 包含 4-bit nibble)。
 * `0x03` (`SET_FILTER`)：配置指定通道硬件位图过滤 (`0`=清空, `1`=放行Label, `2`=屏蔽Label)。
-* `0x04` (`TX_RAW_WORD`)：向下位机发送 32 位 ARINC 字 (payload_1 为原始数据字)。
+* `0x04` (`TX_RAW_WORD`)：向下位机发送 32 位 ARINC 字 (`payload_0` 为原始数据字)。
 * `0x05` (`SET_OPERATING_MODE`)：配置运行模式 (`0`=Config 维护模式, `1`=Operational 运行模式)。
+* `0x06` (`SYNC_CREDITS`)：握手同步指定通道信用窗口与总处理字数 (`payload_0` 低 16 位为上限、高 16 位为空闲槽位，`payload_1` 为 `total_handled`)。
 * `0x07` (`CFGBATCH`)：12 通道原子批量重构 (payload_0 包含 CH0~7，payload_1 包含 CH8~11)。
 * `0x08` (`QUERY_STATUS`)：查询运行模式与 12 通道状态 (ACK 的 channel 承载模式，payload_0/1 承载通道状态掩码)。
 * `0x09` (`PROFILE_OP`)：片上 Flash 配置方案操作 (`0`=List, `1`=Save, `2`=Load, `3`=Boot, `4`=ClearBoot)。
-* `0x0B` (`ABORT_TX`)：紧急终止指定通道发送流，固件原子排空发送队列与 PIO FIFO，并在 ACK 帧载荷中返回丢弃字统计 (`payload_0`)。
+* `0x0B` (`ABORT_TX`)：紧急终止指定通道发送流，固件原子排空发送队列与 PIO FIFO，并在 ACK 帧载荷中返回排空丢弃数 (`payload_0`) 与最新权威 `total_handled` (`payload_1`)。
 
 #### 下位机应答状态码 (AckStatus，填入 CMD_ACK 的 flags 字段)：
 * `0x00` (`OK`)：操作成功完成。
