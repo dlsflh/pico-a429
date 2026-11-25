@@ -2,7 +2,7 @@ use arinc429_core::label::Label;
 use arinc429_core::protocol::BinaryFrame;
 use schemars::JsonSchema;
 use serde::Serialize;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 pub const CHANNEL_COUNT: usize = 12;
 
@@ -20,16 +20,15 @@ pub struct CvtLabelValue {
 }
 
 struct ChannelCvt {
-    words: [AtomicU32; 256],
-    timestamps: [AtomicU32; 256],
+    /// 高 32 位存放 timestamp_us，低 32 位存放 raw_word，单次原子操作彻底消除撕裂读
+    entries: [AtomicU64; 256],
     valid_mask: [AtomicU32; 8],
 }
 
 impl Default for ChannelCvt {
     fn default() -> Self {
         Self {
-            words: std::array::from_fn(|_| AtomicU32::new(0)),
-            timestamps: std::array::from_fn(|_| AtomicU32::new(0)),
+            entries: std::array::from_fn(|_| AtomicU64::new(0)),
             valid_mask: std::array::from_fn(|_| AtomicU32::new(0)),
         }
     }
@@ -38,29 +37,30 @@ impl Default for ChannelCvt {
 impl ChannelCvt {
     fn update(&self, label_octal: u8, raw_word: u32, timestamp_us: u32) {
         let idx = label_octal as usize;
-        self.words[idx].store(raw_word, Ordering::Release);
-        self.timestamps[idx].store(timestamp_us, Ordering::Release);
+        let packed = ((timestamp_us as u64) << 32) | (raw_word as u64);
+        self.entries[idx].store(packed, Ordering::Release);
         let mask_idx = idx / 32;
         let bit = 1u32 << (idx % 32);
-        self.valid_mask[mask_idx].fetch_or(bit, Ordering::Relaxed);
+        self.valid_mask[mask_idx].fetch_or(bit, Ordering::Release);
     }
 
     fn get(&self, label_octal: u8) -> Option<(u32, u32)> {
         let idx = label_octal as usize;
         let mask_idx = idx / 32;
         let bit = 1u32 << (idx % 32);
-        if (self.valid_mask[mask_idx].load(Ordering::Relaxed) & bit) == 0 {
+        if (self.valid_mask[mask_idx].load(Ordering::Acquire) & bit) == 0 {
             return None;
         }
-        let raw = self.words[idx].load(Ordering::Acquire);
-        let ts = self.timestamps[idx].load(Ordering::Acquire);
+        let packed = self.entries[idx].load(Ordering::Acquire);
+        let raw = packed as u32;
+        let ts = (packed >> 32) as u32;
         Some((raw, ts))
     }
 
     fn get_active_labels(&self) -> Vec<u8> {
         let mut labels = Vec::new();
-        for mask_idx in 0..8 {
-            let mask = self.valid_mask[mask_idx].load(Ordering::Relaxed);
+        for (mask_idx, slot) in self.valid_mask.iter().enumerate() {
+            let mask = slot.load(Ordering::Acquire);
             if mask != 0 {
                 for bit in 0..32 {
                     if (mask & (1 << bit)) != 0 {
@@ -91,7 +91,10 @@ impl CurrentValueTable {
     }
 
     pub fn update_from_frame(&self, frame: &BinaryFrame) {
-        let ch = (frame.channel as usize) % CHANNEL_COUNT;
+        let ch = frame.channel as usize;
+        if ch >= CHANNEL_COUNT {
+            return;
+        }
         let raw = frame.raw_word();
         let bus_label = (raw & 0xFF) as u8;
         let octal = Label::from_raw_bus_byte(bus_label).to_octal();
@@ -99,7 +102,10 @@ impl CurrentValueTable {
     }
 
     pub fn get_label(&self, channel: u8, label_octal: u8) -> Option<CvtLabelValue> {
-        let ch = (channel as usize) % CHANNEL_COUNT;
+        let ch = channel as usize;
+        if ch >= CHANNEL_COUNT {
+            return None;
+        }
         let (raw, ts) = self.channels[ch].get(label_octal)?;
         let word = arinc429_core::word::ArincWord::from_raw(raw);
         Some(CvtLabelValue {
@@ -116,7 +122,10 @@ impl CurrentValueTable {
     }
 
     pub fn get_labels(&self, channel: u8, labels: Option<&[u8]>) -> Vec<CvtLabelValue> {
-        let ch = (channel as usize) % CHANNEL_COUNT;
+        let ch = channel as usize;
+        if ch >= CHANNEL_COUNT {
+            return Vec::new();
+        }
         let target_labels: Vec<u8> = match labels {
             Some(list) => list.to_vec(),
             None => self.channels[ch].get_active_labels(),

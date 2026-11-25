@@ -250,17 +250,12 @@ async fn main() -> Result<()> {
         .with_writer(std::io::stderr)
         .init();
 
-    #[cfg(windows)]
-    unsafe {
-        windows::Win32::Media::timeBeginPeriod(1);
-    }
-
     let cli = Cli::parse();
 
     let ring_buffers = Arc::new(TelemetryRingBuffers::default());
     let cvt = Arc::new(CurrentValueTable::default());
 
-    let res = match cli.command {
+    match cli.command {
         Commands::Mcp { cmd } => match cmd {
             McpCommands::Serve => {
                 let dev = DeviceManager::connect(cli.port.as_deref(), ring_buffers, cvt).await?;
@@ -533,6 +528,9 @@ async fn main() -> Result<()> {
             Ok(())
         }
         Commands::Stream(args) => {
+            if args.channel >= 12 {
+                return Err(anyhow!("Channel {} out of range (0..11)", args.channel));
+            }
             let dev = DeviceManager::connect(cli.port.as_deref(), ring_buffers, cvt).await?;
             let is_high_speed = match args.speed.to_ascii_lowercase().as_str() {
                 "high" | "100k" | "100" => true,
@@ -559,6 +557,7 @@ async fn main() -> Result<()> {
                 );
                 dev.set_operating_mode(1).await?;
             }
+            dev.sync_channel_credits(args.channel).await?;
 
             println!(
                 "Streaming {} words on Channel {} (Raw: 0x{:08X}, Speed: {}, Rate: {} Hz)...",
@@ -667,6 +666,13 @@ async fn main() -> Result<()> {
             Ok(())
         }
         Commands::Bit(args) => {
+            if args.tx >= 12 || args.rx >= 12 {
+                return Err(anyhow!(
+                    "Channel out of range (0..11): tx={}, rx={}",
+                    args.tx,
+                    args.rx
+                ));
+            }
             let dev = DeviceManager::connect(cli.port.as_deref(), ring_buffers, cvt).await?;
             let is_high_speed = match args.speed.to_ascii_lowercase().as_str() {
                 "high" | "100k" | "100" => true,
@@ -717,18 +723,22 @@ async fn main() -> Result<()> {
                 "--------------------------------------------------------------------------------"
             );
 
-            // 1. 检查固件运行模式
+            // 1. 检查固件运行模式与收发通道方向/速率一致性
             let (mode, channels) = dev.query_status().await?;
             if mode == 0
                 || !channels[args.tx as usize].0
                 || channels[args.tx as usize].1
+                || channels[args.tx as usize].2 != is_high_speed
                 || !channels[args.rx as usize].0
                 || !channels[args.rx as usize].1
+                || channels[args.rx as usize].2 != is_high_speed
             {
                 if args.auto_config {
                     println!(
-                        "[INFO] 正在自动预配置: CH{} -> TX, CH{} -> RX, 切换至 OPERATIONAL 运行模式...",
-                        args.tx, args.rx
+                        "[INFO] 正在自动预配置: CH{} -> TX, CH{} -> RX ({}), 切换至 OPERATIONAL 运行模式...",
+                        args.tx,
+                        args.rx,
+                        if is_high_speed { "100 kbps" } else { "12.5 kbps" }
                     );
                     dev.configure_channel(args.tx, true, false, is_high_speed)
                         .await?;
@@ -738,7 +748,7 @@ async fn main() -> Result<()> {
                     tokio::time::sleep(Duration::from_millis(50)).await;
                 } else {
                     return Err(anyhow!(
-                        "设备处于 CONFIG 模式或通道方向未就绪。请配置通道并切换至 'pico429 mode run'，或启用 '--auto-config'。"
+                        "设备处于 CONFIG 模式或通道方向/速率未就绪。请配置通道并切换至 'pico429 config mode run'，或启用 '--auto-config'。"
                     ));
                 }
             }
@@ -765,14 +775,17 @@ async fn main() -> Result<()> {
                 let wait_timeout = Duration::from_millis(1000);
 
                 if let Ok(frame) = tokio::time::timeout(wait_timeout, async {
-                    while let Ok(f) = rx_sub.recv().await {
-                        if f.channel == args.rx {
-                            return f;
+                    loop {
+                        match rx_sub.recv().await {
+                            Ok(f) if f.channel == args.rx => return Some(f),
+                            Ok(_) => {}
+                            Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                            Err(tokio::sync::broadcast::error::RecvError::Closed) => return None,
                         }
                     }
-                    std::future::pending::<arinc429_core::protocol::BinaryFrame>().await
                 })
                 .await
+                    && let Some(frame) = frame
                 {
                     captured_raw = frame.raw_word();
                     if captured_raw == expected_raw {
@@ -806,13 +819,19 @@ async fn main() -> Result<()> {
                 }
             }
 
-            // 4. 若请求总数大于 8，则进行批量流回环自测
+            // 4. 若请求总数大于 8，则进行批量流回环自测 (并发订阅避免 broadcast(2048) 溢出)
             if args.count > 8 {
                 let bulk_count = (args.count - 8) as usize;
+                let bulk_rate = if is_high_speed { 2778 } else { 347 };
+                let drain_timeout = if is_high_speed {
+                    Duration::from_millis(500)
+                } else {
+                    Duration::from_millis(1500)
+                };
                 println!();
                 println!(
-                    "Phase 2: 高吞吐连续流负载回环验证 ({} 帧批量流)...",
-                    bulk_count
+                    "Phase 2: 高吞吐连续流负载回环验证 ({} 帧批量流 @ {} Hz)...",
+                    bulk_count, bulk_rate
                 );
 
                 let test_label = 0o270;
@@ -828,22 +847,71 @@ async fn main() -> Result<()> {
                     words.push(raw);
                 }
 
-                let start = std::time::Instant::now();
-                dev.stream_words(args.tx, &words, 2778).await?;
-                tokio::time::sleep(Duration::from_millis(150)).await;
+                while rx_sub.try_recv().is_ok() {}
+                let rx_ch = args.rx;
+                let tx_done = Arc::new(tokio::sync::Notify::new());
+                let tx_done_rx = tx_done.clone();
 
-                let received = dev
-                    .ring_buffers()
-                    .fetch(args.rx, bulk_count, Some(test_label));
+                let collector = tokio::spawn(async move {
+                    let mut received = Vec::with_capacity(bulk_count);
+                    let mut parity_ok = 0usize;
+                    let mut lagged = 0usize;
+                    let mut tx_finished = false;
+
+                    while received.len() < bulk_count {
+                        let wait_dur = if tx_finished {
+                            drain_timeout
+                        } else {
+                            Duration::from_secs(30)
+                        };
+                        tokio::select! {
+                            _ = tx_done_rx.notified(), if !tx_finished => {
+                                tx_finished = true;
+                            }
+                            res = tokio::time::timeout(wait_dur, rx_sub.recv()) => {
+                                match res {
+                                    Ok(Ok(frame)) => {
+                                        if frame.channel == rx_ch {
+                                            let raw = frame.raw_word();
+                                            if arinc429_core::word::ArincWord::from_raw(raw).is_parity_valid() {
+                                                parity_ok += 1;
+                                            }
+                                            received.push(raw);
+                                        }
+                                    }
+                                    Ok(Err(tokio::sync::broadcast::error::RecvError::Lagged(n))) => {
+                                        lagged += n as usize;
+                                    }
+                                    Ok(Err(_)) | Err(_) => break,
+                                }
+                            }
+                        }
+                    }
+                    (received, parity_ok, lagged)
+                });
+
+                let start = std::time::Instant::now();
+                dev.stream_words(args.tx, &words, bulk_rate).await?;
+                tx_done.notify_one();
+
+                let (received, parity_ok, lagged) = collector.await?;
                 let elapsed = start.elapsed();
+                let exact_matches = words
+                    .iter()
+                    .zip(received.iter())
+                    .filter(|(exp, act)| exp == act)
+                    .count();
                 println!(
-                    "  Bulk Stream: Sent {}, Received {} in {:.2}s ({:.1} words/s)",
+                    "  Bulk Stream: Sent {}, Received {}, Exact Match {}, Parity OK {}, Lagged {} in {:.2}s ({:.1} words/s)",
                     bulk_count,
                     received.len(),
+                    exact_matches,
+                    parity_ok,
+                    lagged,
                     elapsed.as_secs_f64(),
                     received.len() as f64 / elapsed.as_secs_f64()
                 );
-                if received.len() >= bulk_count {
+                if lagged == 0 && exact_matches == bulk_count && parity_ok == bulk_count {
                     matched_count += bulk_count;
                 }
             }
@@ -861,6 +929,10 @@ async fn main() -> Result<()> {
                     "  Hardware Loopback BIT: ALL PASSED (100% 完整性, 平均 RTT: {:.2} ms)",
                     total_rtt_ms / 8.0
                 );
+                println!(
+                    "================================================================================"
+                );
+                Ok(())
             } else {
                 println!(
                     "  Hardware Loopback BIT: FAILED (匹配 {}/{}, 丢失/损坏: {})",
@@ -868,18 +940,15 @@ async fn main() -> Result<()> {
                     target_total,
                     target_total - matched_count
                 );
+                println!(
+                    "================================================================================"
+                );
+                Err(anyhow!(
+                    "Hardware Loopback BIT failed ({}/{} matched)",
+                    matched_count,
+                    target_total
+                ))
             }
-            println!(
-                "================================================================================"
-            );
-            Ok(())
         }
-    };
-
-    #[cfg(windows)]
-    unsafe {
-        windows::Win32::Media::timeEndPeriod(1);
     }
-
-    res
 }

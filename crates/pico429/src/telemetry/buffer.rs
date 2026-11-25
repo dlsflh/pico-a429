@@ -81,14 +81,20 @@ impl TelemetryRingBuffers {
     }
 
     pub fn push(&self, frame: BinaryFrame) {
-        let ch = (frame.channel as usize) % CHANNEL_COUNT;
+        let ch = frame.channel as usize;
+        if ch >= CHANNEL_COUNT {
+            return;
+        }
         if let Ok(mut lock) = self.channels[ch].lock() {
             lock.push(frame);
         }
     }
 
     pub fn fetch(&self, channel: u8, limit: usize, label_filter: Option<u8>) -> Vec<BinaryFrame> {
-        let ch = (channel as usize) % CHANNEL_COUNT;
+        let ch = channel as usize;
+        if ch >= CHANNEL_COUNT {
+            return Vec::new();
+        }
         if let Ok(lock) = self.channels[ch].lock() {
             lock.fetch(limit, label_filter)
         } else {
@@ -97,7 +103,10 @@ impl TelemetryRingBuffers {
     }
 
     pub fn stats(&self, channel: u8) -> ChannelStats {
-        let ch = (channel as usize) % CHANNEL_COUNT;
+        let ch = channel as usize;
+        if ch >= CHANNEL_COUNT {
+            return ChannelStats::default();
+        }
         if let Ok(lock) = self.channels[ch].lock() {
             lock.stats.clone()
         } else {

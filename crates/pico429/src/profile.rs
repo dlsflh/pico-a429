@@ -4,13 +4,24 @@ use std::collections::HashMap;
 use std::path::Path;
 
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct TomlProfileRoot {
     pub profile: ProfileMeta,
+    #[serde(default)]
+    pub global: Option<GlobalMeta>,
     #[serde(default)]
     pub channel: HashMap<String, ChannelConfigEntry>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GlobalMeta {
+    #[serde(default)]
+    pub mode: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ProfileMeta {
     pub name: String,
     #[serde(default = "default_version")]
@@ -23,6 +34,7 @@ fn default_version() -> String {
 }
 
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ChannelConfigEntry {
     #[serde(default = "default_direction")]
     pub direction: String,

@@ -22,6 +22,8 @@ pub struct StreamJob {
     pub total_words: usize,
     pub words_sent: Arc<AtomicUsize>,
     pub status: Arc<Mutex<String>>,
+    pub done_notify: Arc<tokio::sync::Notify>,
+    pub result: Arc<Mutex<Option<Result<usize, String>>>>,
     pub handle: tokio::task::JoinHandle<()>,
 }
 
@@ -41,37 +43,50 @@ impl StreamJobManager {
         words: Vec<u32>,
         rate_hz: u32,
         dev: Arc<DeviceManager>,
-    ) -> String {
+    ) -> Arc<StreamJob> {
+        self.spawn_task(channel, words.len(), move |w_sent| async move {
+            dev.stream_words_with_progress(channel, &words, rate_hz, Some(&w_sent))
+                .await
+        })
+        .await
+    }
+
+    pub async fn spawn_task<F, Fut>(
+        &self,
+        channel: u8,
+        total: usize,
+        task_fn: F,
+    ) -> Arc<StreamJob>
+    where
+        F: FnOnce(Arc<AtomicUsize>) -> Fut + Send + 'static,
+        Fut: std::future::Future<Output = Result<usize>> + Send + 'static,
+    {
         let job_id = Uuid::new_v4().to_string();
-        let total = words.len();
         let words_sent = Arc::new(AtomicUsize::new(0));
         let status = Arc::new(Mutex::new("running".to_string()));
+        let done_notify = Arc::new(tokio::sync::Notify::new());
+        let result = Arc::new(Mutex::new(None));
 
         let w_sent = words_sent.clone();
         let w_status = status.clone();
-        let w_dev = dev.clone();
+        let w_notify = done_notify.clone();
+        let w_result = result.clone();
 
         let handle = tokio::spawn(async move {
-            let interval = if rate_hz > 0 {
-                Duration::from_micros(1_000_000 / rate_hz as u64)
-            } else {
-                Duration::from_micros(360)
-            };
+            let res = task_fn(w_sent).await.map_err(|e| e.to_string());
 
-            let mut next_tick = tokio::time::Instant::now();
-            for &word in &words {
-                if w_dev.send_word(channel, word).await.is_err() {
-                    let mut s = w_status.lock().await;
-                    *s = "failed".to_string();
-                    return;
-                }
-                w_sent.fetch_add(1, Ordering::Relaxed);
-                next_tick += interval;
-                tokio::time::sleep_until(next_tick).await;
+            {
+                let mut s = w_status.lock().await;
+                *s = match &res {
+                    Ok(_) => "completed".to_string(),
+                    Err(_) => "failed".to_string(),
+                };
             }
-
-            let mut s = w_status.lock().await;
-            *s = "completed".to_string();
+            {
+                let mut r = w_result.lock().await;
+                *r = Some(res);
+            }
+            w_notify.notify_waiters();
         });
 
         let job = Arc::new(StreamJob {
@@ -80,12 +95,25 @@ impl StreamJobManager {
             total_words: total,
             words_sent,
             status,
+            done_notify,
+            result,
             handle,
         });
 
         let mut lock = self.jobs.lock().await;
-        lock.insert(job_id.clone(), job);
-        job_id
+        if lock.len() >= 64 {
+            let mut finished_ids = Vec::new();
+            for (k, v) in lock.iter() {
+                if v.handle.is_finished() {
+                    finished_ids.push(k.clone());
+                }
+            }
+            for k in finished_ids {
+                lock.remove(&k);
+            }
+        }
+        lock.insert(job_id, job.clone());
+        job
     }
 
     pub async fn get_status(&self, job_id: &str) -> Option<(String, usize, usize)> {
@@ -100,11 +128,28 @@ impl StreamJobManager {
         let mut lock = self.jobs.lock().await;
         if let Some(job) = lock.remove(job_id) {
             job.handle.abort();
-            let mut s = job.status.lock().await;
-            *s = "aborted".to_string();
+            *job.status.lock().await = "aborted".to_string();
+            *job.result.lock().await = Some(Err("Aborted".to_string()));
+            job.done_notify.notify_waiters();
             true
         } else {
             false
+        }
+    }
+
+    pub async fn abort_channel_jobs(&self, channel: u8) {
+        let matching: Vec<Arc<StreamJob>> = {
+            let lock = self.jobs.lock().await;
+            lock.values()
+                .filter(|j| j.channel == channel && !j.handle.is_finished())
+                .cloned()
+                .collect()
+        };
+        for job in matching {
+            job.handle.abort();
+            *job.status.lock().await = "aborted".to_string();
+            *job.result.lock().await = Some(Err("Aborted".to_string()));
+            job.done_notify.notify_waiters();
         }
     }
 }
@@ -379,60 +424,91 @@ impl Pico429McpServer {
 
     #[tool(
         name = "pico429_stream_send",
-        description = "Inject a stream of ARINC 429 words using credit-paced batching. Executes synchronously by default within timeout; falls back to background job if duration exceeds timeout"
+        description = "Inject a stream of ARINC 429 words using credit-paced batching. Executes synchronously by default within timeout; continues seamlessly in background job if duration exceeds timeout"
     )]
     async fn pico429_stream_send(
         &self,
         Parameters(p): Parameters<StreamSendParams>,
     ) -> Result<String, String> {
+        if p.channel >= 12 {
+            return Err(format!("Channel {} out of range (0..11)", p.channel));
+        }
         let rate = p.rate_hz.unwrap_or(2778);
         let timeout_ms = p.timeout_ms.unwrap_or(5000);
         let async_mode = p.async_mode.unwrap_or(false);
 
+        let start = std::time::Instant::now();
+        let job = self
+            .jobs
+            .start_job(p.channel, p.words, rate, self.dev.clone())
+            .await;
+
         if async_mode {
-            let job_id = self
-                .jobs
-                .start_job(p.channel, p.words, rate, self.dev.clone())
-                .await;
             return Ok(serde_json::to_string(&serde_json::json!({
-                "job_id": job_id,
+                "job_id": job.id,
                 "status": "started",
             }))
             .unwrap());
         }
 
-        // Synchronous execution mode with timeout
-        let dev = self.dev.clone();
-        let words = p.words;
-        let channel = p.channel;
+        let notified = job.done_notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
 
-        let start = std::time::Instant::now();
-        let stream_future = dev.stream_words(channel, &words, rate);
+        if let Some(res) = job.result.lock().await.clone() {
+            return match res {
+                Ok(sent) => {
+                    let elapsed = start.elapsed();
+                    Ok(serde_json::to_string(&serde_json::json!({
+                        "status": "completed",
+                        "words_sent": sent,
+                        "elapsed_ms": elapsed.as_millis(),
+                        "rate_achieved_hz": if elapsed.as_secs_f64() > 0.0 {
+                            sent as f64 / elapsed.as_secs_f64()
+                        } else {
+                            0.0
+                        },
+                    }))
+                    .unwrap())
+                }
+                Err(e) => Err(e),
+            };
+        }
 
-        match tokio::time::timeout(Duration::from_millis(timeout_ms), stream_future).await {
-            Ok(Ok(sent)) => {
-                let elapsed = start.elapsed();
-                Ok(serde_json::to_string(&serde_json::json!({
-                    "status": "completed",
-                    "words_sent": sent,
-                    "elapsed_ms": elapsed.as_millis(),
-                    "rate_achieved_hz": sent as f64 / elapsed.as_secs_f64(),
-                }))
-                .unwrap())
+        match tokio::time::timeout(Duration::from_millis(timeout_ms), notified).await {
+            Ok(()) => {
+                let res = job
+                    .result
+                    .lock()
+                    .await
+                    .clone()
+                    .unwrap_or_else(|| Err("Stream job ended without result".to_string()));
+                match res {
+                    Ok(sent) => {
+                        let elapsed = start.elapsed();
+                        Ok(serde_json::to_string(&serde_json::json!({
+                            "status": "completed",
+                            "words_sent": sent,
+                            "elapsed_ms": elapsed.as_millis(),
+                            "rate_achieved_hz": if elapsed.as_secs_f64() > 0.0 {
+                                sent as f64 / elapsed.as_secs_f64()
+                            } else {
+                                0.0
+                            },
+                        }))
+                        .unwrap())
+                    }
+                    Err(e) => Err(e),
+                }
             }
-            Ok(Err(e)) => Err(e.to_string()),
-            Err(_) => {
-                // Timeout exceeded: start background job for remaining words
-                let job_id = self
-                    .jobs
-                    .start_job(channel, words, rate, self.dev.clone())
-                    .await;
-                Ok(serde_json::to_string(&serde_json::json!({
-                    "job_id": job_id,
-                    "status": "running_in_background",
-                    "note": format!("Execution exceeded {}ms timeout and was transitioned to background job", timeout_ms),
-                })).unwrap())
-            }
+            Err(_) => Ok(serde_json::to_string(&serde_json::json!({
+                "job_id": job.id,
+                "status": "running_in_background",
+                "words_sent": job.words_sent.load(Ordering::Relaxed),
+                "total_words": job.total_words,
+                "note": format!("Execution exceeded {}ms timeout and continues in background without duplication", timeout_ms),
+            }))
+            .unwrap()),
         }
     }
 
@@ -465,13 +541,17 @@ impl Pico429McpServer {
         &self,
         Parameters(p): Parameters<AbortStreamParams>,
     ) -> Result<String, String> {
+        if p.channel >= 12 {
+            return Err(format!("Channel {} out of range (0..11)", p.channel));
+        }
+        if let Some(job_id) = &p.job_id {
+            self.jobs.abort_job(job_id).await;
+        }
+        self.jobs.abort_channel_jobs(p.channel).await;
         self.dev
             .abort_stream(p.channel)
             .await
             .map_err(|e| e.to_string())?;
-        if let Some(job_id) = &p.job_id {
-            self.jobs.abort_job(job_id).await;
-        }
         Ok(format!(
             "Stream on Channel {} successfully aborted and purged",
             p.channel
@@ -535,6 +615,9 @@ impl Pico429McpServer {
         &self,
         Parameters(p): Parameters<RunBitParams>,
     ) -> Result<String, String> {
+        if p.tx_channel >= 12 || p.rx_channel >= 12 {
+            return Err("Channel index out of range (0..11)".to_string());
+        }
         let count = p.count.unwrap_or(1000);
         self.dev
             .configure_channel(p.tx_channel, true, false, true)
@@ -557,28 +640,97 @@ impl Pico429McpServer {
             words.push(raw);
         }
 
+        let mut rx_sub = self.dev.subscribe_frames();
+        while rx_sub.try_recv().is_ok() {}
+
+        let rx_ch = p.rx_channel;
+        let expected_len = count as usize;
+        let tx_done = Arc::new(tokio::sync::Notify::new());
+        let tx_done_rx = tx_done.clone();
+
+        let collector = tokio::spawn(async move {
+            let mut received = Vec::with_capacity(expected_len);
+            let mut parity_valid = 0usize;
+            let mut lagged = 0usize;
+            let mut tx_finished = false;
+
+            while received.len() < expected_len {
+                let wait_dur = if tx_finished {
+                    Duration::from_millis(500)
+                } else {
+                    Duration::from_secs(10)
+                };
+
+                tokio::select! {
+                    _ = tx_done_rx.notified(), if !tx_finished => {
+                        tx_finished = true;
+                    }
+                    recv_res = tokio::time::timeout(wait_dur, rx_sub.recv()) => {
+                        match recv_res {
+                            Ok(Ok(frame)) => {
+                                if frame.channel == rx_ch {
+                                    let raw = frame.raw_word();
+                                    let word = arinc429_core::word::ArincWord::from_raw(raw);
+                                    if word.is_parity_valid() {
+                                        parity_valid += 1;
+                                    }
+                                    received.push(raw);
+                                }
+                            }
+                            Ok(Err(tokio::sync::broadcast::error::RecvError::Lagged(n))) => {
+                                lagged += n as usize;
+                            }
+                            Ok(Err(_)) | Err(_) => break,
+                        }
+                    }
+                }
+            }
+            (received, parity_valid, lagged)
+        });
+
         let start = std::time::Instant::now();
         self.dev
             .stream_words(p.tx_channel, &words, 2778)
             .await
             .map_err(|e| e.to_string())?;
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        tx_done.notify_one();
 
-        let received =
-            self.dev
-                .ring_buffers()
-                .fetch(p.rx_channel, count as usize, Some(test_label));
+        let (received, parity_valid, lagged) = collector.await.map_err(|e| e.to_string())?;
         let elapsed = start.elapsed();
 
-        let passed = received.len() >= count as usize;
+        let exact_matches = words
+            .iter()
+            .zip(received.iter())
+            .filter(|(expected, actual)| expected == actual)
+            .count();
+
+        let passed = lagged == 0
+            && received.len() == expected_len
+            && exact_matches == expected_len
+            && parity_valid == expected_len;
+        let parity_pct = if !received.is_empty() {
+            format!(
+                "{:.2}%",
+                (parity_valid as f64 / received.len() as f64) * 100.0
+            )
+        } else {
+            "0.00%".to_string()
+        };
+
         let result = serde_json::json!({
             "test": "hardware_loopback_bit",
             "passed": passed,
             "words_sent": count,
             "words_received": received.len(),
+            "exact_matches": exact_matches,
+            "lagged_frames": lagged,
             "elapsed_ms": elapsed.as_millis(),
-            "rate_words_per_sec": count as f64 / elapsed.as_secs_f64(),
-            "parity_accuracy": "100%",
+            "rate_words_per_sec": if elapsed.as_secs_f64() > 0.0 {
+                count as f64 / elapsed.as_secs_f64()
+            } else {
+                0.0
+            },
+            "parity_accuracy": parity_pct,
         });
 
         serde_json::to_string_pretty(&result).map_err(|e| e.to_string())
@@ -590,4 +742,44 @@ pub async fn run_mcp_server(dev: Arc<DeviceManager>) -> Result<()> {
     let running = server.serve(rmcp::transport::stdio()).await?;
     running.waiting().await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn test_mcp_stream_timeout_continues_without_duplication() {
+        let mgr = StreamJobManager::new();
+        let total_dispatched = Arc::new(AtomicUsize::new(0));
+        let dispatched_clone = total_dispatched.clone();
+
+        let job = mgr
+            .spawn_task(0, 10, move |progress| async move {
+                for _ in 0..10 {
+                    tokio::time::sleep(Duration::from_millis(15)).await;
+                    dispatched_clone.fetch_add(1, Ordering::SeqCst);
+                    progress.fetch_add(1, Ordering::SeqCst);
+                }
+                Ok(10)
+            })
+            .await;
+
+        let notified = job.done_notify.notified();
+        tokio::pin!(notified);
+        let wait_res = tokio::time::timeout(Duration::from_millis(40), notified).await;
+        assert!(wait_res.is_err(), "Sync wait should time out while job continues");
+
+        let (status_mid, sent_mid, total_mid) = mgr.get_status(&job.id).await.unwrap();
+        assert_eq!(status_mid, "running");
+        assert_eq!(total_mid, 10);
+        assert!(sent_mid > 0 && sent_mid < 10);
+
+        // Wait for background job to finish naturally without restarting from index 0
+        job.done_notify.notified().await;
+        let (status_end, sent_end, _) = mgr.get_status(&job.id).await.unwrap();
+        assert_eq!(status_end, "completed");
+        assert_eq!(sent_end, 10);
+        assert_eq!(total_dispatched.load(Ordering::SeqCst), 10);
+    }
 }
