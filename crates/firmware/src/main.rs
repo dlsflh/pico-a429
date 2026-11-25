@@ -25,7 +25,7 @@ use arinc429_core::filter::LabelFilter;
 use crate::channel::ChannelDirection;
 use crate::driver::ChannelDevice;
 use crate::flash_storage::{FLASH_MGR, FlashProfileManager};
-use crate::usb_service::{usb_cdc_rx_task, usb_cdc_tx_task, usb_task};
+use crate::usb_service::{cmd_dispatch_task, usb_cdc_rx_task, usb_cdc_tx_task, usb_task};
 
 bind_interrupts!(struct Irqs {
     USBCTRL_IRQ => embassy_rp::usb::InterruptHandler<USB>;
@@ -91,12 +91,13 @@ async fn main(spawner: Spawner) {
 
     let state = STATE.init(State::new());
     let cdc_class = CdcAcmClass::new(&mut builder, state, 64);
-    let (sender, receiver) = cdc_class.split();
+    let (sender, receiver, control) = cdc_class.split_with_control();
     let usb = builder.build();
 
     spawner.spawn(usb_task(usb).unwrap());
     spawner.spawn(usb_cdc_rx_task(receiver).unwrap());
-    spawner.spawn(usb_cdc_tx_task(sender).unwrap());
+    spawner.spawn(cmd_dispatch_task().unwrap());
+    spawner.spawn(usb_cdc_tx_task(sender, control).unwrap());
 
     // 2. 初始化 Flash 配置管理器与开机自启动 Profile 槽位检测 (零开销内存映射只读)
     let mgr = FlashProfileManager::new();

@@ -1,14 +1,14 @@
 //! 片上非易失 Flash 配置存储管理器 (RP2350 On-Chip Flash NV Storage)
 //!
-//! 在 4MB Flash 最高扇区 (0x003F_F000) 划分存储空间，
-//! 支持 4 个独立配置 Profile 槽位与开机自启动槽位指定，完整持久化 12 通道配置与 LabelFilter。
-//! 采用直接内存映射读取 (Zero Overhead Read) 与 RP2350 BootROM RAM 函数写入，
-//! 彻底规避 embassy-rp 0.10.0 HAL BOOTRAM_BASE 崩溃与内存未对齐隐患。
+//! 在 4MB Flash 末尾保留 8 KB 双扇区 (Sector A: 0x003F_E000, Sector B: 0x003F_F000) 实现 A/B Ping-Pong 掉电原子持久化：
+//! - 支持 4 个独立配置 Profile 槽位与开机自启动槽位指定，完整持久化 12 通道配置与 LabelFilter；
+//! - 元数据页附带单调递增 generation 与 CRC16 校验，每次写入仅擦写非激活扇区，任何时刻掉电至少保留上一个完整有效版本；
+//! - 兼容从旧单扇区固件 (0x003F_F000) 平滑迁移，并在内部独占单个 scratch 缓冲以节省 9 KB SRAM 与消除 static mut UB。
 
 use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
 use embassy_sync::mutex::Mutex;
 
-use arinc429_core::protocol::{PROFILE_MAGIC, PROFILE_RECORD_LEN, ProfileRecord};
+use arinc429_core::protocol::{PROFILE_MAGIC, PROFILE_RECORD_LEN, ProfileRecord, crc16_ccitt};
 
 pub static FLASH_MGR: Mutex<CriticalSectionRawMutex, Option<FlashProfileManager>> =
     Mutex::new(None);
@@ -16,12 +16,16 @@ pub static FLASH_MGR: Mutex<CriticalSectionRawMutex, Option<FlashProfileManager>
 pub const FLASH_BASE: u32 = 0x1000_0000;
 pub const FLASH_CAPACITY: usize = 4 * 1024 * 1024;
 pub const SECTOR_SIZE: usize = 4096;
-pub const PROFILE_SECTOR_OFFSET: u32 = (FLASH_CAPACITY - SECTOR_SIZE) as u32;
+pub const SECTOR_A_OFFSET: u32 = (FLASH_CAPACITY - 2 * SECTOR_SIZE) as u32;
+pub const SECTOR_B_OFFSET: u32 = (FLASH_CAPACITY - SECTOR_SIZE) as u32;
 pub const MAX_PROFILE_SLOTS: usize = 4;
 pub const SECTOR_MAGIC: u32 = 0x5345_4354; // "SECT"
 
+const META_OFFSET: usize = MAX_PROFILE_SLOTS * PROFILE_RECORD_LEN;
+const META_PAGE_LEN: usize = 256;
+
 /// 存储扇区已使用总长度：4 个 512 字节 Profile 记录 (2048B) + 1 个 256 字节元数据页 (256B) = 2304 字节 (9 个 256B 页)
-pub const SECTOR_STORAGE_LEN: usize = (MAX_PROFILE_SLOTS * PROFILE_RECORD_LEN) + 256;
+pub const SECTOR_STORAGE_LEN: usize = META_OFFSET + META_PAGE_LEN;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FlashError {
@@ -57,7 +61,7 @@ impl BootRomPointers {
 }
 
 /// 放置在 SRAM (.data.ram_func) 中的安全 Flash 擦写底层执行函数
-/// 保证在 XIP 关闭期间，指令完全从 SRAM 读取，绝不触发 Flash 指令取指
+/// 保证在 XIP 关闭期间，指令完全从 SRAM 读取，绝不触发 Flash 指令取指或 panic 跨回 Flash
 #[inline(never)]
 #[unsafe(link_section = ".data.ram_func")]
 unsafe fn write_flash_inner_rom(
@@ -76,7 +80,9 @@ unsafe fn write_flash_inner_rom(
     }
 }
 
-pub struct FlashProfileManager;
+pub struct FlashProfileManager {
+    scratch: [u8; SECTOR_STORAGE_LEN],
+}
 
 impl Default for FlashProfileManager {
     fn default() -> Self {
@@ -86,43 +92,145 @@ impl Default for FlashProfileManager {
 
 impl FlashProfileManager {
     pub const fn new() -> Self {
-        Self
-    }
-
-    /// 零开销内存映射读取扇区存储缓冲 (安全、非侵入、免关中断)
-    pub fn read_storage(&self, buf: &mut [u8; SECTOR_STORAGE_LEN]) {
-        let flash_ptr = (FLASH_BASE + PROFILE_SECTOR_OFFSET) as *const u8;
-        unsafe {
-            core::ptr::copy_nonoverlapping(flash_ptr, buf.as_mut_ptr(), SECTOR_STORAGE_LEN);
+        Self {
+            scratch: [0u8; SECTOR_STORAGE_LEN],
         }
     }
 
-    /// 关全局中断并在 SRAM 中安全执行 4KB 扇区擦除与多页写入
-    pub fn write_storage(&mut self, buf: &[u8; SECTOR_STORAGE_LEN]) -> Result<(), FlashError> {
-        let ptrs = BootRomPointers::get();
-        cortex_m::interrupt::free(|_| unsafe {
-            write_flash_inner_rom(
-                &ptrs,
-                PROFILE_SECTOR_OFFSET,
-                buf.as_ptr(),
-                SECTOR_STORAGE_LEN,
+    fn read_flash_bytes(flash_offset: u32, dst: &mut [u8]) {
+        let flash_ptr = (FLASH_BASE + flash_offset) as *const u8;
+        unsafe {
+            core::ptr::copy_nonoverlapping(flash_ptr, dst.as_mut_ptr(), dst.len());
+        }
+    }
+
+    fn read_sector_meta(sector_offset: u32) -> Option<(Option<u8>, u32)> {
+        let mut meta = [0u8; META_PAGE_LEN];
+        Self::read_flash_bytes(sector_offset + META_OFFSET as u32, &mut meta);
+
+        let magic = u32::from_le_bytes([meta[0], meta[1], meta[2], meta[3]]);
+        if magic != SECTOR_MAGIC {
+            return None;
+        }
+        let generation = u32::from_le_bytes([meta[8], meta[9], meta[10], meta[11]]);
+        if generation == 0 {
+            return None;
+        }
+        let stored_crc = u16::from_le_bytes([meta[254], meta[255]]);
+        if crc16_ccitt(&meta[..254]) != stored_crc {
+            return None;
+        }
+        let boot_slot = if (meta[4] as usize) < MAX_PROFILE_SLOTS {
+            Some(meta[4])
+        } else {
+            None
+        };
+        Some((boot_slot, generation))
+    }
+
+    /// 兼容从旧单扇区固件 (0x003F_F000, 无 generation 与 meta_crc16) 平滑读取升级
+    fn check_legacy_sector_b() -> Option<Option<u8>> {
+        let mut meta = [0u8; META_PAGE_LEN];
+        Self::read_flash_bytes(SECTOR_B_OFFSET + META_OFFSET as u32, &mut meta);
+        let magic = u32::from_le_bytes([meta[0], meta[1], meta[2], meta[3]]);
+        let generation = u32::from_le_bytes([meta[8], meta[9], meta[10], meta[11]]);
+        let stored_crc = u16::from_le_bytes([meta[254], meta[255]]);
+
+        if magic == SECTOR_MAGIC && generation == 0 && stored_crc == 0 {
+            let boot = if (meta[4] as usize) < MAX_PROFILE_SLOTS {
+                Some(meta[4])
+            } else {
+                None
+            };
+            return Some(boot);
+        }
+
+        // 旧版 save_profile 可能仅写了 ProfileRecord 而未置位 SECTOR_MAGIC
+        let mut rec_bytes = [0u8; PROFILE_RECORD_LEN];
+        for slot in 0..MAX_PROFILE_SLOTS {
+            Self::read_flash_bytes(
+                SECTOR_B_OFFSET + (slot * PROFILE_RECORD_LEN) as u32,
+                &mut rec_bytes,
             );
+            if ProfileRecord::from_bytes(&rec_bytes).verify() {
+                return Some(None);
+            }
+        }
+        None
+    }
+
+    /// 选择当前有效的最新扇区 `(sector_offset, boot_slot, generation)`
+    fn active_sector(&self) -> Option<(u32, Option<u8>, u32)> {
+        let meta_a = Self::read_sector_meta(SECTOR_A_OFFSET);
+        let meta_b = Self::read_sector_meta(SECTOR_B_OFFSET);
+
+        match (meta_a, meta_b) {
+            (Some((boot_a, gen_a)), Some((boot_b, gen_b))) => {
+                if gen_a >= gen_b {
+                    Some((SECTOR_A_OFFSET, boot_a, gen_a))
+                } else {
+                    Some((SECTOR_B_OFFSET, boot_b, gen_b))
+                }
+            }
+            (Some((boot_a, gen_a)), None) => Some((SECTOR_A_OFFSET, boot_a, gen_a)),
+            (None, Some((boot_b, gen_b))) => Some((SECTOR_B_OFFSET, boot_b, gen_b)),
+            (None, None) => Self::check_legacy_sector_b().map(|boot| (SECTOR_B_OFFSET, boot, 0)),
+        }
+    }
+
+    fn prepare_scratch_from_active(&mut self) -> (u32, u32, Option<u8>) {
+        if let Some((active_off, boot_slot, generation)) = self.active_sector() {
+            Self::read_flash_bytes(active_off, &mut self.scratch);
+            let target_off = if active_off == SECTOR_A_OFFSET {
+                SECTOR_B_OFFSET
+            } else {
+                SECTOR_A_OFFSET
+            };
+            let next_gen = generation.wrapping_add(1).max(1);
+            (target_off, next_gen, boot_slot)
+        } else {
+            self.scratch.fill(0);
+            self.scratch[META_OFFSET + 4] = 0xFF;
+            (SECTOR_A_OFFSET, 1, None)
+        }
+    }
+
+    fn commit_scratch(
+        &mut self,
+        target_offset: u32,
+        next_gen: u32,
+        boot_slot: Option<u8>,
+    ) -> Result<(), FlashError> {
+        let meta = &mut self.scratch[META_OFFSET..SECTOR_STORAGE_LEN];
+        meta[0..4].copy_from_slice(&SECTOR_MAGIC.to_le_bytes());
+        meta[4] = boot_slot.unwrap_or(0xFF);
+        meta[5..8].fill(0);
+        meta[8..12].copy_from_slice(&next_gen.to_le_bytes());
+        meta[12..254].fill(0);
+        let crc = crc16_ccitt(&meta[..254]);
+        meta[254..256].copy_from_slice(&crc.to_le_bytes());
+
+        let ptrs = BootRomPointers::get();
+        let data_ptr = self.scratch.as_ptr();
+        cortex_m::interrupt::free(|_| unsafe {
+            write_flash_inner_rom(&ptrs, target_offset, data_ptr, SECTOR_STORAGE_LEN);
         });
         Ok(())
     }
 
-    /// 零拷贝直接从 Flash 内存映射区读取单槽位 ProfileRecord (仅消耗 512B 局部栈空间)
+    /// 零拷贝直接从当前激活扇区读取单槽位 ProfileRecord (仅消耗 512B 局部栈空间)
     pub fn load_profile(&mut self, slot: u8) -> Result<ProfileRecord, FlashError> {
         if slot as usize >= MAX_PROFILE_SLOTS {
             return Err(FlashError::InvalidSlot(slot));
         }
 
+        let Some((active_off, _, _)) = self.active_sector() else {
+            return Err(FlashError::EmptySlot);
+        };
+
         let offset = (slot as usize) * PROFILE_RECORD_LEN;
-        let flash_ptr = (FLASH_BASE + PROFILE_SECTOR_OFFSET + offset as u32) as *const u8;
         let mut rec_bytes = [0u8; PROFILE_RECORD_LEN];
-        unsafe {
-            core::ptr::copy_nonoverlapping(flash_ptr, rec_bytes.as_mut_ptr(), PROFILE_RECORD_LEN);
-        }
+        Self::read_flash_bytes(active_off + offset as u32, &mut rec_bytes);
         let record = ProfileRecord::from_bytes(&rec_bytes);
 
         if !record.verify() {
@@ -131,7 +239,7 @@ impl FlashProfileManager {
         Ok(record)
     }
 
-    /// 完整保存包含 12 通道方向、速率与 LabelFilter 规则的 Profile
+    /// 完整保存包含 12 通道方向、速率与 LabelFilter 规则的 Profile (写入非激活扇区)
     pub fn save_profile(
         &mut self,
         slot: u8,
@@ -145,9 +253,7 @@ impl FlashProfileManager {
             return Err(FlashError::InvalidSlot(slot));
         }
 
-        static mut WRITE_BUF: [u8; SECTOR_STORAGE_LEN] = [0u8; SECTOR_STORAGE_LEN];
-        let buf = unsafe { &mut *core::ptr::addr_of_mut!(WRITE_BUF) };
-        self.read_storage(buf);
+        let (target_off, next_gen, boot_slot) = self.prepare_scratch_from_active();
 
         let mut rec = ProfileRecord {
             magic: PROFILE_MAGIC,
@@ -160,14 +266,12 @@ impl FlashProfileManager {
             filter_bitmaps: *filter_bitmaps,
             crc16: 0,
         };
-
         rec.crc16 = rec.compute_crc();
 
         let offset = (slot as usize) * PROFILE_RECORD_LEN;
-        buf[offset..offset + PROFILE_RECORD_LEN].copy_from_slice(&rec.to_bytes());
+        self.scratch[offset..offset + PROFILE_RECORD_LEN].copy_from_slice(&rec.to_bytes());
 
-        self.write_storage(buf)?;
-        Ok(())
+        self.commit_scratch(target_off, next_gen, boot_slot)
     }
 
     pub fn set_boot_slot(&mut self, slot: u8) -> Result<(), FlashError> {
@@ -178,30 +282,14 @@ impl FlashProfileManager {
         // 严格前置校验：必须确认目标槽位包含有效配置且通过 CRC16 校验，严禁将空槽位设为自启
         self.load_profile(slot)?;
 
-        static mut WRITE_BUF: [u8; SECTOR_STORAGE_LEN] = [0u8; SECTOR_STORAGE_LEN];
-        let buf = unsafe { &mut *core::ptr::addr_of_mut!(WRITE_BUF) };
-        self.read_storage(buf);
-
-        let offset = MAX_PROFILE_SLOTS * PROFILE_RECORD_LEN;
-        buf[offset..offset + 4].copy_from_slice(&SECTOR_MAGIC.to_le_bytes());
-        buf[offset + 4] = slot;
-
-        self.write_storage(buf)?;
-        Ok(())
+        let (target_off, next_gen, _) = self.prepare_scratch_from_active();
+        self.commit_scratch(target_off, next_gen, Some(slot))
     }
 
-    /// 清空开机自启动设置 (重置为上电默认静默基态)
+    /// 清空开机自启动设置 (写入有效空头并递增 generation，避免重启后旧扇区复活)
     pub fn clear_boot_slot(&mut self) -> Result<(), FlashError> {
-        static mut WRITE_BUF: [u8; SECTOR_STORAGE_LEN] = [0u8; SECTOR_STORAGE_LEN];
-        let buf = unsafe { &mut *core::ptr::addr_of_mut!(WRITE_BUF) };
-        self.read_storage(buf);
-
-        let offset = MAX_PROFILE_SLOTS * PROFILE_RECORD_LEN;
-        buf[offset..offset + 4].copy_from_slice(&0u32.to_le_bytes());
-        buf[offset + 4] = 0xFF;
-
-        self.write_storage(buf)?;
-        Ok(())
+        let (target_off, next_gen, _) = self.prepare_scratch_from_active();
+        self.commit_scratch(target_off, next_gen, None)
     }
 
     /// 清空指定槽位的配置 Profile (将其完全归零并清除 CRC)
@@ -210,56 +298,26 @@ impl FlashProfileManager {
             return Err(FlashError::InvalidSlot(slot));
         }
 
-        static mut WRITE_BUF: [u8; SECTOR_STORAGE_LEN] = [0u8; SECTOR_STORAGE_LEN];
-        let buf = unsafe { &mut *core::ptr::addr_of_mut!(WRITE_BUF) };
-        self.read_storage(buf);
-
+        let (target_off, next_gen, mut boot_slot) = self.prepare_scratch_from_active();
         let offset = (slot as usize) * PROFILE_RECORD_LEN;
-        buf[offset..offset + PROFILE_RECORD_LEN].fill(0);
+        self.scratch[offset..offset + PROFILE_RECORD_LEN].fill(0);
 
-        // 若当前自启动槽位恰为此槽位，同步清除自启动
-        let boot_offset = MAX_PROFILE_SLOTS * PROFILE_RECORD_LEN;
-        let boot_magic = u32::from_le_bytes([
-            buf[boot_offset],
-            buf[boot_offset + 1],
-            buf[boot_offset + 2],
-            buf[boot_offset + 3],
-        ]);
-        if boot_magic == SECTOR_MAGIC && buf[boot_offset + 4] == slot {
-            buf[boot_offset..boot_offset + 4].fill(0);
-            buf[boot_offset + 4] = 0xFF;
+        if boot_slot == Some(slot) {
+            boot_slot = None;
         }
 
-        self.write_storage(buf)?;
-        Ok(())
+        self.commit_scratch(target_off, next_gen, boot_slot)
     }
 
-    /// 清空所有 4 个槽位与自启动元数据 (重置整个存储扇区为全 0 静默基态)
+    /// 清空所有 4 个槽位与自启动元数据 (写入带递增 generation 的有效空扇区，防止旧扇区复活)
     pub fn clear_all(&mut self) -> Result<(), FlashError> {
-        static mut WRITE_BUF: [u8; SECTOR_STORAGE_LEN] = [0u8; SECTOR_STORAGE_LEN];
-        let buf = unsafe { &mut *core::ptr::addr_of_mut!(WRITE_BUF) };
-        buf.fill(0);
-        let boot_offset = MAX_PROFILE_SLOTS * PROFILE_RECORD_LEN;
-        buf[boot_offset + 4] = 0xFF;
-
-        self.write_storage(buf)?;
-        Ok(())
+        let (target_off, next_gen, _) = self.prepare_scratch_from_active();
+        self.scratch.fill(0);
+        self.commit_scratch(target_off, next_gen, None)
     }
 
-    /// 仅读取 5 字节自启动元数据，零额外栈开销
+    /// 读取当前激活扇区的自启动槽位
     pub fn get_boot_slot(&self) -> Option<u8> {
-        let offset = MAX_PROFILE_SLOTS * PROFILE_RECORD_LEN;
-        let flash_ptr = (FLASH_BASE + PROFILE_SECTOR_OFFSET + offset as u32) as *const u8;
-        let mut meta = [0u8; 5];
-        unsafe {
-            core::ptr::copy_nonoverlapping(flash_ptr, meta.as_mut_ptr(), 5);
-        }
-        let magic = u32::from_le_bytes([meta[0], meta[1], meta[2], meta[3]]);
-        let slot = meta[4];
-        if magic == SECTOR_MAGIC && (slot as usize) < MAX_PROFILE_SLOTS {
-            Some(slot)
-        } else {
-            None
-        }
+        self.active_sector().and_then(|(_, boot_slot, _)| boot_slot)
     }
 }

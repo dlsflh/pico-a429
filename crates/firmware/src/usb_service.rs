@@ -7,13 +7,13 @@
 //! - 固件内部零字符串格式化、零堆分配，具备确定性的硬实时响应。
 
 use core::cell::RefCell;
-use embassy_futures::select::{Either, select};
+use embassy_futures::select::{Either4, select4};
 use embassy_rp::peripherals::USB;
 use embassy_rp::usb::Driver;
 use embassy_sync::blocking_mutex::Mutex as BlockingMutex;
 use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
 use embassy_sync::channel::Channel;
-use embassy_usb::class::cdc_acm::{Receiver, Sender};
+use embassy_usb::class::cdc_acm::{ControlChanged, Receiver, Sender};
 
 use arinc429_core::label::Label;
 use arinc429_core::protocol::{
@@ -22,13 +22,16 @@ use arinc429_core::protocol::{
 };
 
 use crate::channel::{
-    ACTIVE_CHANNEL_COUNT, ChannelControlCmd, ChannelDirection, GLOBAL_RX_PUBSUB,
+    ACTIVE_CHANNEL_COUNT, ChannelControlCmd, ChannelDirection, ChannelError, GLOBAL_RX_PUBSUB,
     apply_all_channels_batch, apply_channel_config, apply_profile, channel_direction,
     pause_all_channels, resume_all_channels, send_to_channel_ctrl, send_to_channel_tx,
 };
 
 /// 向上位机发送控制命令回执的专用非阻塞队列 (深度 32，防突发指令丢弃)
 pub static USB_CMD_RESP_QUEUE: Channel<CriticalSectionRawMutex, BinaryFrame, 32> = Channel::new();
+
+/// 控制命令异步解耦队列 (深度 16，防止 usb_cdc_rx_task 在 Flash 擦写或控制流期间阻塞 USB OUT)
+pub static USB_CMD_REQ_QUEUE: Channel<CriticalSectionRawMutex, BinaryFrame, 16> = Channel::new();
 
 /// 暂存上位机下发的 32 字节配置方案名称 (线程安全临界区保护，消除 unsafe 裸指针)
 static STAGED_PROFILE_NAME: BlockingMutex<CriticalSectionRawMutex, RefCell<[u8; 32]>> =
@@ -72,9 +75,29 @@ pub async fn usb_cdc_rx_task(mut receiver: Receiver<'static, Driver<'static, USB
                     find_frame_in_stream(&stream_buf.0[cursor..stream_len])
                 {
                     if frame.frame_type == frame_types::CMD_REQ {
-                        execute_binary_command(frame).await;
-                    } else if frame.frame_type == frame_types::STREAM_TX_DATA {
-                        let _ = send_to_channel_tx(frame.channel, frame.stream_word());
+                        if USB_CMD_REQ_QUEUE.try_send(frame).is_err() {
+                            let ack = BinaryFrame::new_cmd_ack(
+                                frame.channel,
+                                ack_status::ERR_BUFFER_FULL,
+                                frame.seq_num,
+                                0,
+                                0,
+                            );
+                            let _ = USB_CMD_RESP_QUEUE.try_send(ack);
+                        }
+                    } else if frame.frame_type == frame_types::STREAM_TX_DATA
+                        && let Err(ChannelError::ConfigMode(ch)) =
+                            send_to_channel_tx(frame.channel, frame.stream_word(), true)
+                    {
+                        let evt = BinaryFrame::new_full(
+                            frame_types::ASYNC_EVENT,
+                            ch,
+                            ack_status::ERR_MODE_CONFLICT,
+                            frame.seq_num,
+                            0,
+                            0,
+                        );
+                        let _ = USB_CMD_RESP_QUEUE.try_send(evt);
                     }
                     cursor += consumed;
                 }
@@ -103,14 +126,26 @@ pub async fn usb_cdc_rx_task(mut receiver: Receiver<'static, Driver<'static, USB
     }
 }
 
-/// 广播初始流量控制信用给上位机 (枚举完成自启动)
+/// 独立的控制命令异步派发任务 (从 USB RX 任务解耦，严禁阻塞 USB OUT)
+#[embassy_executor::task]
+pub async fn cmd_dispatch_task() {
+    loop {
+        let frame = USB_CMD_REQ_QUEUE.receive().await;
+        execute_binary_command(frame).await;
+    }
+}
+
+/// 广播初始流量控制信用给上位机 (在 DTR 上升沿执行，携带真实队列与总处理计数)
 async fn broadcast_initial_credits(sender: &mut Sender<'static, Driver<'static, USB>>) {
     let mut buf = [0u8; 64];
     let mut offset = 0;
     for ch in 0..ACTIVE_CHANNEL_COUNT as u8 {
         let hs = crate::channel::channel_is_high_speed(ch);
-        let ceiling = if hs { 128 } else { 32 };
-        let frame = BinaryFrame::new_stream_credit(ch, 0, ceiling, 0);
+        let ceiling: u32 = if hs { 128 } else { 32 };
+        let queued = crate::channel::channel_tx_queue_len(ch);
+        let free_slots = ceiling.saturating_sub(queued);
+        let total_handled = crate::channel::channel_total_handled(ch);
+        let frame = BinaryFrame::new_stream_credit(ch, 0, free_slots, total_handled);
         frame.encode_to_slice(&mut buf[offset..offset + BINARY_FRAME_LEN]);
         offset += BINARY_FRAME_LEN;
         if offset == 64 {
@@ -120,48 +155,92 @@ async fn broadcast_initial_credits(sender: &mut Sender<'static, Driver<'static, 
     }
     if offset > 0 {
         let _ = cdc_sender_write_all(sender, &buf[..offset]).await;
+    } else {
+        // 12 * 16 = 192B 为 64B 整数倍，补发单包 ZLP 确保 Windows usbser.sys 立即上交初始信用帧
+        let _ = embassy_time::with_timeout(
+            embassy_time::Duration::from_millis(300),
+            sender.write_packet(&[]),
+        )
+        .await;
     }
 }
 
-/// 扫描并聚合全部发生信用变动的通道，直接原位打包为 64B 批次发送
+/// 扫描并聚合全部发生信用变动的通道，直接原位打包为 64B 批次发送 (仅在写入成功后提交水位)
 async fn flush_dirty_credits(sender: &mut Sender<'static, Driver<'static, USB>>) {
+    if !sender.dtr() {
+        crate::channel::CREDIT_DIRTY_MASK.store(0, core::sync::atomic::Ordering::Release);
+        return;
+    }
     let mask = crate::channel::CREDIT_DIRTY_MASK.swap(0, core::sync::atomic::Ordering::AcqRel);
     if mask == 0 {
         return;
     }
     let mut buf = [0u8; 64];
-    let mut offset = 0;
+    let mut offset = 0usize;
+    let mut chunk_channels = [0u8; 4];
+    let mut chunk_handled = [0u32; 4];
+    let mut chunk_len = 0usize;
+    let mut sent_mask = 0u16;
+
     for ch in 0..ACTIVE_CHANNEL_COUNT as u8 {
         if (mask & (1 << ch)) != 0 {
-            let consumed = crate::channel::CUMULATIVE_CONSUMED_COUNTER[ch as usize]
-                .load(core::sync::atomic::Ordering::Relaxed);
-            let dropped = crate::channel::DROPPED_TX_WORDS[ch as usize]
-                .load(core::sync::atomic::Ordering::Relaxed);
-            let total_handled = consumed.wrapping_add(dropped);
-            crate::channel::LAST_REPORTED_HANDLED[ch as usize]
-                .store(total_handled, core::sync::atomic::Ordering::Relaxed);
-
+            let total_handled = crate::channel::channel_total_handled(ch);
             let hs = crate::channel::channel_is_high_speed(ch);
-            let ceiling = if hs { 128 } else { 32 };
-            let frame = BinaryFrame::new_stream_credit(ch, 0, ceiling, total_handled);
+            let ceiling: u32 = if hs { 128 } else { 32 };
+            let queued = crate::channel::channel_tx_queue_len(ch);
+            let free_slots = ceiling.saturating_sub(queued);
+            let frame = BinaryFrame::new_stream_credit(ch, 0, free_slots, total_handled);
             frame.encode_to_slice(&mut buf[offset..offset + BINARY_FRAME_LEN]);
+            chunk_channels[chunk_len] = ch;
+            chunk_handled[chunk_len] = total_handled;
+            chunk_len += 1;
             offset += BINARY_FRAME_LEN;
             if offset == 64 {
-                let _ = cdc_sender_write_all(sender, &buf).await;
+                if cdc_sender_write_all(sender, &buf).await.is_ok() {
+                    for i in 0..chunk_len {
+                        let c = chunk_channels[i];
+                        crate::channel::LAST_REPORTED_HANDLED[c as usize]
+                            .store(chunk_handled[i], core::sync::atomic::Ordering::Relaxed);
+                        sent_mask |= 1 << c;
+                    }
+                } else {
+                    let remaining = mask & !sent_mask;
+                    if remaining != 0 {
+                        crate::channel::CREDIT_DIRTY_MASK
+                            .fetch_or(remaining, core::sync::atomic::Ordering::Release);
+                    }
+                    return;
+                }
                 offset = 0;
+                chunk_len = 0;
             }
         }
     }
     if offset > 0 {
-        let _ = cdc_sender_write_all(sender, &buf[..offset]).await;
+        if cdc_sender_write_all(sender, &buf[..offset]).await.is_ok() {
+            for i in 0..chunk_len {
+                let c = chunk_channels[i];
+                crate::channel::LAST_REPORTED_HANDLED[c as usize]
+                    .store(chunk_handled[i], core::sync::atomic::Ordering::Relaxed);
+            }
+        } else {
+            let remaining = mask & !sent_mask;
+            if remaining != 0 {
+                crate::channel::CREDIT_DIRTY_MASK
+                    .fetch_or(remaining, core::sync::atomic::Ordering::Release);
+            }
+        }
     }
 }
 
 /// 独立的 USB CDC 发送任务：统一调度命令回执、流量信用与业务遥测流
 ///
-/// 优先保障上位机命令 ACK 即时输出，在 host 未连接/未读时自动丢弃滞留总线遥测，消灭死锁。
+/// 优先保障上位机命令 ACK 即时输出，仅在 DTR 有效时发送遥测与信用，消灭上电超时阻塞。
 #[embassy_executor::task]
-pub async fn usb_cdc_tx_task(mut sender: Sender<'static, Driver<'static, USB>>) {
+pub async fn usb_cdc_tx_task(
+    mut sender: Sender<'static, Driver<'static, USB>>,
+    control: ControlChanged<'static>,
+) {
     #[repr(align(4))]
     struct AlignedBatchBuffer([u8; 64]);
 
@@ -172,15 +251,28 @@ pub async fn usb_cdc_tx_task(mut sender: Sender<'static, Driver<'static, USB>>) 
         .expect("Failed to acquire USB subscriber on GLOBAL_RX_PUBSUB");
 
     sender.wait_connection().await;
-    broadcast_initial_credits(&mut sender).await;
+    let mut last_dtr = false;
 
     loop {
+        let dtr = sender.dtr();
+        if dtr && !last_dtr {
+            broadcast_initial_credits(&mut sender).await;
+        }
+        last_dtr = dtr;
+
         // 先排空累积的流控信用帧
         flush_dirty_credits(&mut sender).await;
 
-        match select(USB_CMD_RESP_QUEUE.receive(), subscriber.next_message_pure()).await {
-            // 分支 1：命令回执 (最高调度优先级，始终以 16 字节 CMD_ACK 二进制帧即刻响应)
-            Either::First(ack_frame) => {
+        match select4(
+            USB_CMD_RESP_QUEUE.receive(),
+            crate::channel::CREDIT_SIGNAL.wait(),
+            control.control_changed(),
+            subscriber.next_message_pure(),
+        )
+        .await
+        {
+            // 分支 1：命令回执/异步告警 (最高调度优先级)
+            Either4::First(ack_frame) => {
                 let mut single_buf = [0u8; BINARY_FRAME_LEN];
                 ack_frame.encode_to_slice(&mut single_buf);
                 if cdc_sender_write_all(&mut sender, &single_buf)
@@ -188,11 +280,17 @@ pub async fn usb_cdc_tx_task(mut sender: Sender<'static, Driver<'static, USB>>) 
                     .is_err()
                 {
                     sender.wait_connection().await;
-                    broadcast_initial_credits(&mut sender).await;
+                    last_dtr = false;
                 }
             }
-            // 分支 2：总线接收遥测数据流 (16 字节 ARINC_DATA 二进制帧流)
-            Either::Second(first_frame) => {
+            // 分支 2：纯 TX 信用变动唤醒
+            Either4::Second(()) => {
+                flush_dirty_credits(&mut sender).await;
+            }
+            // 分支 3：CDC 控制线状态变化 (DTR 上升沿即时唤醒并在循环顶部广播初始信用)
+            Either4::Third(()) => {}
+            // 分支 4：总线接收遥测数据流 (16 字节 ARINC_DATA 二进制帧流)
+            Either4::Fourth(first_frame) => {
                 // 若 host 未就绪监听 (DTR 假)，静默跳过，避免总线背景流量塞满 IN 端点导致后续命令卡死
                 if !sender.dtr() {
                     continue;
@@ -222,7 +320,7 @@ pub async fn usb_cdc_tx_task(mut sender: Sender<'static, Driver<'static, USB>>) 
                     .is_err()
                 {
                     sender.wait_connection().await;
-                    broadcast_initial_credits(&mut sender).await;
+                    last_dtr = false;
                 }
             }
         }
@@ -314,11 +412,33 @@ async fn execute_binary_command(req: BinaryFrame) {
                     return;
                 }
             };
-            let updated_filter = crate::channel::update_channel_filter(ch, action);
-            let _ =
-                send_to_channel_ctrl(ch, ChannelControlCmd::SetFullFilter(updated_filter)).await;
-            let ack = BinaryFrame::new_cmd_ack(ch, ack_status::OK, req.seq_num, req.payload_0, 0);
-            let _ = USB_CMD_RESP_QUEUE.try_send(ack);
+            match crate::channel::update_channel_filter(ch, action) {
+                Ok(updated_filter) => {
+                    let _ = send_to_channel_ctrl(
+                        ch,
+                        ChannelControlCmd::SetFullFilter(updated_filter),
+                    )
+                    .await;
+                    let ack = BinaryFrame::new_cmd_ack(
+                        ch,
+                        ack_status::OK,
+                        req.seq_num,
+                        req.payload_0,
+                        0,
+                    );
+                    let _ = USB_CMD_RESP_QUEUE.try_send(ack);
+                }
+                Err(_) => {
+                    let ack = BinaryFrame::new_cmd_ack(
+                        ch,
+                        ack_status::ERR_MODE_CONFLICT,
+                        req.seq_num,
+                        0,
+                        0,
+                    );
+                    let _ = USB_CMD_RESP_QUEUE.try_send(ack);
+                }
+            }
         }
         opcodes::TX_RAW_WORD => {
             let ch = req.channel;
@@ -331,7 +451,7 @@ async fn execute_binary_command(req: BinaryFrame) {
                 let _ = USB_CMD_RESP_QUEUE.try_send(ack);
                 return;
             }
-            match send_to_channel_tx(ch, req.payload_0) {
+            match send_to_channel_tx(ch, req.payload_0, false) {
                 Ok(()) => {
                     let ack =
                         BinaryFrame::new_cmd_ack(ch, ack_status::OK, req.seq_num, req.payload_0, 0);
@@ -365,6 +485,24 @@ async fn execute_binary_command(req: BinaryFrame) {
             };
             let ack = BinaryFrame::new_cmd_ack(0, ack_status::OK, req.seq_num, current_mode, 0);
             let _ = USB_CMD_RESP_QUEUE.try_send(ack);
+        }
+        opcodes::SYNC_CREDITS => {
+            let ch = req.channel;
+            if (ch as usize) < ACTIVE_CHANNEL_COUNT {
+                let hs = crate::channel::channel_is_high_speed(ch);
+                let ceiling: u32 = if hs { 128 } else { 32 };
+                let queued = crate::channel::channel_tx_queue_len(ch);
+                let free_slots = ceiling.saturating_sub(queued);
+                let total_handled = crate::channel::channel_total_handled(ch);
+                let p0 = (ceiling & 0xFFFF) | ((free_slots & 0xFFFF) << 16);
+                let ack =
+                    BinaryFrame::new_cmd_ack(ch, ack_status::OK, req.seq_num, p0, total_handled);
+                let _ = USB_CMD_RESP_QUEUE.try_send(ack);
+            } else {
+                let ack =
+                    BinaryFrame::new_cmd_ack(ch, ack_status::ERR_INVALID_PARAM, req.seq_num, 0, 0);
+                let _ = USB_CMD_RESP_QUEUE.try_send(ack);
+            }
         }
         opcodes::CFGBATCH => {
             let channels = unpack_12_channels(req.payload_0, req.payload_1);
@@ -607,8 +745,24 @@ async fn execute_binary_command(req: BinaryFrame) {
         opcodes::ABORT_TX => {
             let ch = req.channel;
             if (ch as usize) < ACTIVE_CHANNEL_COUNT {
+                crate::channel::PURGE_DONE_SIGNALS[ch as usize].reset();
                 let _ = send_to_channel_ctrl(ch, ChannelControlCmd::PurgeTx).await;
-                let ack = BinaryFrame::new_cmd_ack(ch, ack_status::OK, req.seq_num, 0, 0);
+                let (drained, total_handled) = match embassy_time::with_timeout(
+                    embassy_time::Duration::from_millis(200),
+                    crate::channel::PURGE_DONE_SIGNALS[ch as usize].wait(),
+                )
+                .await
+                {
+                    Ok(vals) => vals,
+                    Err(_) => (0, crate::channel::channel_total_handled(ch)),
+                };
+                let ack = BinaryFrame::new_cmd_ack(
+                    ch,
+                    ack_status::OK,
+                    req.seq_num,
+                    drained,
+                    total_handled,
+                );
                 let _ = USB_CMD_RESP_QUEUE.try_send(ack);
             } else {
                 let ack =

@@ -10,8 +10,9 @@ use embassy_sync::blocking_mutex::Mutex as BlockingMutex;
 use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
 use embassy_sync::channel::Channel;
 use embassy_sync::pubsub::PubSubChannel;
+use embassy_sync::signal::Signal;
 
-use arinc429_core::filter::LabelFilter;
+use arinc429_core::filter::{FilterError, LabelFilter};
 use arinc429_core::protocol::{BinaryFrame, FilterAction, ProfileRecord, flags, frame_types};
 use arinc429_core::word::ArincWord;
 
@@ -182,28 +183,27 @@ static RUNTIME_CHANNEL_FILTERS: BlockingMutex<
     [LabelFilter::new_accept_all(); ACTIVE_CHANNEL_COUNT],
 ));
 
-/// 更新单个通道的 Filter 并返回更新后的副本
-pub fn update_channel_filter(ch: u8, action: FilterAction) -> LabelFilter {
-    let mut updated = LabelFilter::new_accept_all();
-    if (ch as usize) < ACTIVE_CHANNEL_COUNT {
-        RUNTIME_CHANNEL_FILTERS.lock(|cell| {
-            let mut filters = cell.borrow_mut();
-            let f = &mut filters[ch as usize];
-            match action {
-                FilterAction::Allow(label) => {
-                    let _ = f.allow_label(label);
-                }
-                FilterAction::Block(label) => {
-                    let _ = f.block_label(label);
-                }
-                FilterAction::Clear => {
-                    *f = LabelFilter::new_accept_all();
-                }
-            }
-            updated = *f;
-        });
+/// 更新单个通道的 Filter 并返回更新后的副本 (严禁吞掉模式冲突错误)
+pub fn update_channel_filter(ch: u8, action: FilterAction) -> Result<LabelFilter, FilterError> {
+    if (ch as usize) >= ACTIVE_CHANNEL_COUNT {
+        return Ok(LabelFilter::new_accept_all());
     }
-    updated
+    RUNTIME_CHANNEL_FILTERS.lock(|cell| {
+        let mut filters = cell.borrow_mut();
+        let f = &mut filters[ch as usize];
+        match action {
+            FilterAction::Allow(label) => {
+                f.allow_label(label)?;
+            }
+            FilterAction::Block(label) => {
+                f.block_label(label)?;
+            }
+            FilterAction::Clear => {
+                *f = LabelFilter::new_accept_all();
+            }
+        }
+        Ok(*f)
+    })
 }
 
 /// 直接设置通道过滤器快照 (用于加载 Profile)
@@ -237,6 +237,7 @@ pub enum ChannelError {
     NotTxChannel(u8),
     QueueFull(u8),
     ChannelDisabled(u8),
+    ConfigMode(u8),
 }
 
 /// 接收到的单帧消息包
@@ -370,41 +371,83 @@ pub static LAST_REPORTED_HANDLED: [AtomicU32; ACTIVE_CHANNEL_COUNT] = [
 /// 流量控制信用更新脏位掩码 (bit 0..11 代表 channel 0..11 有信用变动待发送)
 pub static CREDIT_DIRTY_MASK: AtomicU16 = AtomicU16::new(0);
 
-/// 触发通道流量控制检查并按需标记脏位
+/// 唤醒 usb_cdc_tx_task 下发流量控制信用帧的异步信号 (解决纯 TX 无 RX 时永不唤醒问题)
+pub static CREDIT_SIGNAL: Signal<CriticalSectionRawMutex, ()> = Signal::new();
+
+/// PurgeTx 完成回传信号 (携带 `(drained, total_handled)`)
+pub static PURGE_DONE_SIGNALS: [Signal<CriticalSectionRawMutex, (u32, u32)>; ACTIVE_CHANNEL_COUNT] =
+    [const { Signal::new() }; ACTIVE_CHANNEL_COUNT];
+
+/// 获取通道当前累计已处理总字数 (`consumed + dropped`)
+#[inline]
+pub fn channel_total_handled(channel_id: u8) -> u32 {
+    if (channel_id as usize) >= ACTIVE_CHANNEL_COUNT {
+        return 0;
+    }
+    let ch = channel_id as usize;
+    let consumed = CUMULATIVE_CONSUMED_COUNTER[ch].load(Ordering::Relaxed);
+    let dropped = DROPPED_TX_WORDS[ch].load(Ordering::Relaxed);
+    consumed.wrapping_add(dropped)
+}
+
+/// 获取通道软件 TX 队列当前待发送字数
+#[inline]
+pub fn channel_tx_queue_len(channel_id: u8) -> u32 {
+    if (channel_id as usize) >= ACTIVE_CHANNEL_COUNT {
+        return 0;
+    }
+    CHANNEL_TX_QUEUES[channel_id as usize].len() as u32
+}
+
+/// 触发通道流量控制检查并按需标记脏位与唤醒 USB 发送任务
 pub fn check_and_mark_credit_dirty(channel_id: u8) {
     if (channel_id as usize) >= ACTIVE_CHANNEL_COUNT {
         return;
     }
     let ch = channel_id as usize;
-    let consumed = CUMULATIVE_CONSUMED_COUNTER[ch].load(Ordering::Relaxed);
-    let dropped = DROPPED_TX_WORDS[ch].load(Ordering::Relaxed);
-    let total_handled = consumed.wrapping_add(dropped);
+    let total_handled = channel_total_handled(channel_id);
     let last = LAST_REPORTED_HANDLED[ch].load(Ordering::Relaxed);
     let delta = total_handled.wrapping_sub(last);
 
     let is_high_speed = channel_is_high_speed(channel_id);
     let threshold = if is_high_speed { 32 } else { 8 };
 
-    if delta >= threshold || CHANNEL_TX_QUEUES[ch].is_empty() {
+    if delta >= threshold || (CHANNEL_TX_QUEUES[ch].is_empty() && delta > 0) {
         CREDIT_DIRTY_MASK.fetch_or(1 << channel_id, Ordering::Release);
+        CREDIT_SIGNAL.signal(());
     }
 }
 
-/// 向指定通道投递发送数据帧 (非阻塞 Fail-Fast，零信用泄漏)
-pub fn send_to_channel_tx(channel_id: u8, raw_word: u32) -> Result<(), ChannelError> {
+/// 向指定通道投递发送数据帧 (非阻塞 Fail-Fast，严格隔离 Config 模式并维持信用守恒)
+pub fn send_to_channel_tx(
+    channel_id: u8,
+    raw_word: u32,
+    count_drop_on_reject: bool,
+) -> Result<(), ChannelError> {
     if (channel_id as usize) >= ACTIVE_CHANNEL_COUNT {
         return Err(ChannelError::ChannelOutOfRange(channel_id));
+    }
+    if is_config_mode() {
+        if count_drop_on_reject {
+            DROPPED_TX_WORDS[channel_id as usize].fetch_add(1, Ordering::Relaxed);
+            check_and_mark_credit_dirty(channel_id);
+        }
+        return Err(ChannelError::ConfigMode(channel_id));
     }
     match channel_direction(channel_id) {
         Some(ChannelDirection::Tx) => {}
         Some(ChannelDirection::Disabled) => {
-            DROPPED_TX_WORDS[channel_id as usize].fetch_add(1, Ordering::Relaxed);
-            check_and_mark_credit_dirty(channel_id);
+            if count_drop_on_reject {
+                DROPPED_TX_WORDS[channel_id as usize].fetch_add(1, Ordering::Relaxed);
+                check_and_mark_credit_dirty(channel_id);
+            }
             return Err(ChannelError::ChannelDisabled(channel_id));
         }
         _ => {
-            DROPPED_TX_WORDS[channel_id as usize].fetch_add(1, Ordering::Relaxed);
-            check_and_mark_credit_dirty(channel_id);
+            if count_drop_on_reject {
+                DROPPED_TX_WORDS[channel_id as usize].fetch_add(1, Ordering::Relaxed);
+                check_and_mark_credit_dirty(channel_id);
+            }
             return Err(ChannelError::NotTxChannel(channel_id));
         }
     }
@@ -412,8 +455,10 @@ pub fn send_to_channel_tx(channel_id: u8, raw_word: u32) -> Result<(), ChannelEr
         .try_send(raw_word)
         .is_err()
     {
-        DROPPED_TX_WORDS[channel_id as usize].fetch_add(1, Ordering::Relaxed);
-        check_and_mark_credit_dirty(channel_id);
+        if count_drop_on_reject {
+            DROPPED_TX_WORDS[channel_id as usize].fetch_add(1, Ordering::Relaxed);
+            check_and_mark_credit_dirty(channel_id);
+        }
         Err(ChannelError::QueueFull(channel_id))
     } else {
         Ok(())

@@ -32,6 +32,8 @@ pub struct ChannelDevice<'d, T: Instance, const SM: usize> {
     direction: ChannelDirection,
     speed: ArincSpeed,
     filter: LabelFilter,
+    initialized: bool,
+    running: bool,
 }
 
 impl<'d, T: Instance, const SM: usize> ChannelDevice<'d, T, SM> {
@@ -60,6 +62,8 @@ impl<'d, T: Instance, const SM: usize> ChannelDevice<'d, T, SM> {
             direction: ChannelDirection::Disabled,
             speed: initial_speed,
             filter,
+            initialized: false,
+            running: false,
         };
 
         dev.reconfigure(initial_dir, initial_speed);
@@ -92,6 +96,15 @@ impl<'d, T: Instance, const SM: usize> ChannelDevice<'d, T, SM> {
 
     /// 动态原子重构通道方向与速率 (Stop -> Clear -> Configure -> Start)
     pub fn reconfigure(&mut self, dir: ChannelDirection, speed: ArincSpeed) {
+        let should_run = dir != ChannelDirection::Disabled && !crate::channel::is_config_mode();
+        if self.initialized
+            && self.direction == dir
+            && self.speed == speed
+            && self.running == should_run
+        {
+            return;
+        }
+
         // 1. 停用状态机并显式清退硬件 FIFO (重构前排空残留字，杜绝指针与生命周期错位)
         self.sm.set_enable(false);
         self.sm.clear_fifos();
@@ -103,10 +116,6 @@ impl<'d, T: Instance, const SM: usize> ChannelDevice<'d, T, SM> {
 
         match dir {
             ChannelDirection::Tx => {
-                // 配置物理引脚为无上拉输出或在 Config 模式下保持高阻输入
-                self.pin_a.set_pull(Pull::None);
-                self.pin_b.set_pull(Pull::None);
-
                 let mut cfg = embassy_rp::pio::Config::default();
                 cfg.use_program(self.tx_prog, &[]);
                 cfg.set_set_pins(&[&self.pin_a, &self.pin_b]);
@@ -124,15 +133,21 @@ impl<'d, T: Instance, const SM: usize> ChannelDevice<'d, T, SM> {
 
                 self.sm.set_config(&cfg);
 
-                if !crate::channel::is_config_mode() {
+                if should_run {
+                    self.pin_a.set_pull(Pull::None);
+                    self.pin_b.set_pull(Pull::None);
                     self.sm
                         .set_pin_dirs(Direction::Out, &[&self.pin_a, &self.pin_b]);
                     self.sm.restart();
                     self.sm.set_enable(true);
+                    self.running = true;
                 } else {
+                    self.pin_a.set_pull(Pull::Down);
+                    self.pin_b.set_pull(Pull::Down);
                     self.sm
                         .set_pin_dirs(Direction::In, &[&self.pin_a, &self.pin_b]);
                     self.sm.set_enable(false);
+                    self.running = false;
                 }
             }
             ChannelDirection::Rx => {
@@ -163,16 +178,18 @@ impl<'d, T: Instance, const SM: usize> ChannelDevice<'d, T, SM> {
 
                 self.sm.set_config(&cfg);
 
-                if !crate::channel::is_config_mode() {
+                if should_run {
                     self.sm.restart();
                     self.sm.set_enable(true);
+                    self.running = true;
                 } else {
                     self.sm.set_enable(false);
+                    self.running = false;
                 }
             }
             ChannelDirection::Disabled => {
-                self.pin_a.set_pull(Pull::None);
-                self.pin_b.set_pull(Pull::None);
+                self.pin_a.set_pull(Pull::Down);
+                self.pin_b.set_pull(Pull::Down);
                 self.sm
                     .set_pin_dirs(Direction::In, &[&self.pin_a, &self.pin_b]);
 
@@ -181,33 +198,46 @@ impl<'d, T: Instance, const SM: usize> ChannelDevice<'d, T, SM> {
                 self.sm.set_config(&cfg);
 
                 self.sm.set_enable(false);
+                self.running = false;
             }
         }
+        self.initialized = true;
     }
 
-    /// 暂停物理收发工作 (切换引脚为高阻输入以确保物理总线静默，并清空 PIO 硬件 FIFO 与时钟计数器)
+    /// 暂停物理收发工作 (切换引脚为弱下拉输入以确保物理总线静默，并清空 PIO 硬件 FIFO 与时钟计数器)
     pub fn pause(&mut self) {
         self.sm.set_enable(false);
         self.sm.clear_fifos();
         self.sm.restart();
+        self.running = false;
         if self.direction == ChannelDirection::Tx {
+            self.pin_a.set_pull(Pull::Down);
+            self.pin_b.set_pull(Pull::Down);
             self.sm
                 .set_pin_dirs(Direction::In, &[&self.pin_a, &self.pin_b]);
         }
     }
 
-    /// 恢复物理收发工作 (必须受全局 OperatingMode 严格把关)
+    /// 恢复物理收发工作 (幂等检查：已在运行中的通道禁止无故 restart)
     pub fn resume(&mut self) {
         if self.direction != ChannelDirection::Disabled && !crate::channel::is_config_mode() {
-            if self.direction == ChannelDirection::Tx {
-                self.sm
-                    .set_pin_dirs(Direction::Out, &[&self.pin_a, &self.pin_b]);
+            if !self.running {
+                if self.direction == ChannelDirection::Tx {
+                    self.pin_a.set_pull(Pull::None);
+                    self.pin_b.set_pull(Pull::None);
+                    self.sm
+                        .set_pin_dirs(Direction::Out, &[&self.pin_a, &self.pin_b]);
+                }
+                self.sm.restart();
+                self.sm.set_enable(true);
+                self.running = true;
             }
-            self.sm.restart();
-            self.sm.set_enable(true);
         } else {
             self.sm.set_enable(false);
+            self.running = false;
             if self.direction == ChannelDirection::Tx {
+                self.pin_a.set_pull(Pull::Down);
+                self.pin_b.set_pull(Pull::Down);
                 self.sm
                     .set_pin_dirs(Direction::In, &[&self.pin_a, &self.pin_b]);
             }
@@ -263,7 +293,10 @@ impl<'d, T: Instance, const SM: usize> ChannelDevice<'d, T, SM> {
                         .fetch_add(drained, core::sync::atomic::Ordering::Relaxed);
                 }
                 self.sm.clear_fifos();
+                let total_handled = crate::channel::channel_total_handled(channel_id);
                 crate::channel::check_and_mark_credit_dirty(channel_id);
+                crate::channel::PURGE_DONE_SIGNALS[channel_id as usize]
+                    .signal((drained, total_handled));
             }
         }
     }
