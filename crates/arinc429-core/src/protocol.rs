@@ -43,6 +43,7 @@ pub mod opcodes {
     pub const SET_FILTER: u8 = 0x03;
     pub const TX_RAW_WORD: u8 = 0x04;
     pub const SET_OPERATING_MODE: u8 = 0x05;
+    pub const SYNC_CREDITS: u8 = 0x06;
     pub const CFGBATCH: u8 = 0x07;
     pub const QUERY_STATUS: u8 = 0x08;
     pub const PROFILE_OP: u8 = 0x09;
@@ -166,12 +167,11 @@ impl BinaryFrame {
         seq_num: u16,
         word: u32,
         timestamp_or_tag: u32,
-        odd_parity: bool,
     ) -> Self {
         Self {
             frame_type: frame_types::STREAM_TX_DATA,
             channel: channel & 0x0F,
-            flags: if odd_parity { 0x01 } else { 0x00 },
+            flags: 0x00,
             seq_num,
             payload_0: word,
             payload_1: timestamp_or_tag,
@@ -302,18 +302,18 @@ impl BinaryFrame {
     }
 }
 
-/// CRC-16-CCITT (Poly: 0x1021, Init: 0xFFFF)
+/// CRC-16-CCITT 16 项半字节查找表 (Poly: 0x1021, 32 字节常量表)
+const CRC16_CCITT_NIBBLE_LUT: [u16; 16] = [
+    0x0000, 0x1021, 0x2042, 0x3063, 0x4084, 0x50A5, 0x60C6, 0x70E7, 0x8108, 0x9129, 0xA14A, 0xB16B,
+    0xC18C, 0xD1AD, 0xE1CE, 0xF1EF,
+];
+
+/// CRC-16-CCITT (Poly: 0x1021, Init: 0xFFFF, 半字节查表加速)
 pub fn crc16_ccitt(data: &[u8]) -> u16 {
     let mut crc: u16 = 0xFFFF;
     for &byte in data {
-        crc ^= (byte as u16) << 8;
-        for _ in 0..8 {
-            if (crc & 0x8000) != 0 {
-                crc = (crc << 1) ^ 0x1021;
-            } else {
-                crc <<= 1;
-            }
-        }
+        crc = (crc << 4) ^ CRC16_CCITT_NIBBLE_LUT[((crc >> 12) as u8 ^ (byte >> 4)) as usize];
+        crc = (crc << 4) ^ CRC16_CCITT_NIBBLE_LUT[((crc >> 12) as u8 ^ (byte & 0x0F)) as usize];
     }
     crc
 }
@@ -415,9 +415,9 @@ impl ProfileRecord {
 
         // 72..76 保留对齐
         let mut offset = 76;
-        for ch in 0..12 {
-            for word in 0..8 {
-                let bytes = self.filter_bitmaps[ch][word].to_le_bytes();
+        for ch_bitmaps in &self.filter_bitmaps {
+            for word in ch_bitmaps {
+                let bytes = word.to_le_bytes();
                 buf[offset..offset + 4].copy_from_slice(&bytes);
                 offset += 4;
             }
@@ -644,5 +644,42 @@ mod tests {
         assert!(restored_f1.matches(crate::label::Label::from_octal(0o310), true));
         assert!(restored_f1.matches(crate::label::Label::from_octal(0o203), true));
         assert!(!restored_f1.matches(crate::label::Label::from_octal(0o377), true));
+    }
+
+    #[test]
+    fn test_crc16_lut_matches_bitwise_exhaustive() {
+        fn bitwise_ref(data: &[u8]) -> u16 {
+            let mut crc: u16 = 0xFFFF;
+            for &byte in data {
+                crc ^= (byte as u16) << 8;
+                for _ in 0..8 {
+                    if (crc & 0x8000) != 0 {
+                        crc = (crc << 1) ^ 0x1021;
+                    } else {
+                        crc <<= 1;
+                    }
+                }
+            }
+            crc
+        }
+
+        // Empty slice
+        assert_eq!(crc16_ccitt(&[]), bitwise_ref(&[]));
+
+        // Exhaustive all 256 single-byte inputs
+        for b in 0..=255u8 {
+            assert_eq!(crc16_ccitt(&[b]), bitwise_ref(&[b]), "Mismatch on byte 0x{b:02X}");
+        }
+
+        // Multi-byte frame-sized (12B) and profile-sized (510B) pseudo-random deterministic patterns
+        let mut buf = [0u8; 510];
+        let mut state = 0x9E37_79B9u32;
+        for byte in &mut buf {
+            state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+            *byte = (state >> 24) as u8;
+        }
+        assert_eq!(crc16_ccitt(&buf[..12]), bitwise_ref(&buf[..12]));
+        assert_eq!(crc16_ccitt(&buf[..254]), bitwise_ref(&buf[..254]));
+        assert_eq!(crc16_ccitt(&buf), bitwise_ref(&buf));
     }
 }

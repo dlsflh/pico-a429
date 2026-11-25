@@ -8,11 +8,11 @@ fn test_stream_tx_data_frame_layout_and_codec() {
     let seq_num = 1234u16;
     let word = 0xE048D013u32;
     let tag = 9999u32;
-    let frame = BinaryFrame::new_stream_tx(channel, seq_num, word, tag, true);
+    let frame = BinaryFrame::new_stream_tx(channel, seq_num, word, tag);
 
     assert_eq!(frame.frame_type, frame_types::STREAM_TX_DATA);
     assert_eq!(frame.channel, channel);
-    assert_eq!(frame.flags, 0x01); // odd_parity enable
+    assert_eq!(frame.flags, 0x00);
     assert_eq!(frame.seq_num, seq_num);
     assert_eq!(frame.stream_word(), word);
     assert_eq!(frame.payload_1, tag);
@@ -26,7 +26,7 @@ fn test_stream_tx_data_frame_layout_and_codec() {
     assert_eq!(consumed, 16);
     assert_eq!(decoded.frame_type, frame_types::STREAM_TX_DATA);
     assert_eq!(decoded.channel, channel);
-    assert_eq!(decoded.flags, 0x01);
+    assert_eq!(decoded.flags, 0x00);
     assert_eq!(decoded.seq_num, seq_num);
     assert_eq!(decoded.stream_word(), word);
     assert_eq!(decoded.payload_1, tag);
@@ -80,7 +80,7 @@ fn test_abort_tx_cmd_req() {
 
 #[test]
 fn test_stream_frame_crc_corruption_rejection() {
-    let frame = BinaryFrame::new_stream_tx(0, 1, 0x12345678, 0, false);
+    let frame = BinaryFrame::new_stream_tx(0, 1, 0x12345678, 0);
     let mut buf = [0u8; BINARY_FRAME_LEN];
     frame.encode_to_slice(&mut buf);
 
