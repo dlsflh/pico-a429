@@ -1,8 +1,19 @@
 #![no_std]
 #![no_main]
 
+#[cfg(feature = "debug-rtt")]
 use defmt_rtt as _;
+#[cfg(feature = "debug-rtt")]
 use panic_probe as _;
+
+#[cfg(not(feature = "debug-rtt"))]
+#[panic_handler]
+fn panic(_info: &core::panic::PanicInfo) -> ! {
+    cortex_m::interrupt::disable();
+    loop {
+        cortex_m::asm::wfi();
+    }
+}
 
 pub mod channel;
 pub mod driver;

@@ -1,8 +1,7 @@
 [target.thumbv8m.main-none-eabihf]
-runner = "probe-rs run --chip RP2350"
+runner = "probe-rs run --chip RP2350 --protocol swd --speed 1000"
 rustflags = [
     "-C", "link-arg=-Tlink.x",
-    "-C", "link-arg=-Tdefmt.x",
     "-C", "target-cpu=cortex-m33",
 ]
 

@@ -1,5 +1,6 @@
 use anyhow::{Context, Result, anyhow};
 use clap::{Args, Parser, Subcommand};
+#[cfg(feature = "mcp")]
 use pico429::mcp::run_mcp_server;
 use pico429::telemetry::{CurrentValueTable, TelemetryRingBuffers};
 use pico429::transport::DeviceManager;
@@ -39,12 +40,16 @@ enum Commands {
     /// Execute hardware loopback Built-In Test (BIT) with 8 standard avionics vectors
     Bit(BitArgs),
     /// Run native Model Context Protocol (MCP) server
+    #[cfg(feature = "mcp")]
     Mcp {
         #[command(subcommand)]
         cmd: McpCommands,
     },
+    /// Reboot device into RP2350 USB BOOTSEL flashing mode
+    Bootsel,
 }
 
+#[cfg(feature = "mcp")]
 #[derive(Subcommand, Debug)]
 enum McpCommands {
     /// Run MCP server over stdio for AI coding agents
@@ -256,12 +261,21 @@ async fn main() -> Result<()> {
     let cvt = Arc::new(CurrentValueTable::default());
 
     match cli.command {
+        #[cfg(feature = "mcp")]
         Commands::Mcp { cmd } => match cmd {
             McpCommands::Serve => {
                 let dev = DeviceManager::connect(cli.port.as_deref(), ring_buffers, cvt).await?;
                 run_mcp_server(dev).await
             }
         },
+        Commands::Bootsel => {
+            let dev = DeviceManager::connect(cli.port.as_deref(), ring_buffers, cvt).await?;
+            dev.reboot_to_bootsel()
+                .await
+                .context("Failed to send REBOOT_TO_BOOTSEL command")?;
+            println!("Device is rebooting into USB BOOTSEL mode...");
+            Ok(())
+        }
         Commands::Status => {
             let dev = DeviceManager::connect(cli.port.as_deref(), ring_buffers, cvt).await?;
             let ping = dev.ping().await.context("Device ping failed")?;

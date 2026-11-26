@@ -1,12 +1,14 @@
 use arinc429_core::label::Label;
 use arinc429_core::protocol::BinaryFrame;
+#[cfg(feature = "mcp")]
 use schemars::JsonSchema;
 use serde::Serialize;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 pub const CHANNEL_COUNT: usize = 12;
 
-#[derive(Debug, Clone, Serialize, JsonSchema)]
+#[derive(Debug, Clone, Serialize)]
+#[cfg_attr(feature = "mcp", derive(JsonSchema))]
 pub struct CvtLabelValue {
     pub channel: u8,
     pub label_octal: u8,

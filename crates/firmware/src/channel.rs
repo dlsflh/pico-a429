@@ -17,7 +17,8 @@ use arinc429_core::protocol::{BinaryFrame, FilterAction, ProfileRecord, flags, f
 use arinc429_core::word::ArincWord;
 
 /// 通道工作模式
-#[derive(Debug, Clone, Copy, PartialEq, Eq, defmt::Format)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "debug-rtt", derive(defmt::Format))]
 pub enum ChannelDirection {
     Disabled,
     Tx,
@@ -231,7 +232,8 @@ pub fn get_channel_filters_snapshot()
 }
 
 /// 通道操作错误枚举
-#[derive(Debug, Clone, Copy, PartialEq, Eq, defmt::Format)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "debug-rtt", derive(defmt::Format))]
 pub enum ChannelError {
     ChannelOutOfRange(u8),
     NotTxChannel(u8),

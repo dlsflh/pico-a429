@@ -12,4 +12,7 @@ fn main() {
         .unwrap();
     println!("cargo:rustc-link-search={}", out.display());
     println!("cargo:rerun-if-changed=memory.x");
+    if env::var_os("CARGO_FEATURE_DEBUG_RTT").is_some() {
+        println!("cargo:rustc-link-arg=-Tdefmt.x");
+    }
 }

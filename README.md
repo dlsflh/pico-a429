@@ -68,6 +68,7 @@ pico-429/
 │   ├── arinc429-core/         # 纯 no_std 核心协议库 (32位字格式、奇偶校验、位图过滤、流传输协议)
 │   ├── firmware/              # Pico 2 嵌入式固件 (Embassy 异步协程、PIO 微码、Flash、USB CDC)
 │   └── pico429/               # 纯 Rust 上位机引擎、CLI 终端与原生 MCP 服务器
+├── xtask/                     # 零外部依赖构建、依赖卫生检查 (cargo-machete) 与一键烧录工作流
 └── profiles/                  # 12 通道 TOML 声明式配置示例
 ```
 
@@ -87,24 +88,40 @@ pico-429/
 
 ---
 
-### 1. 运行工作空间测试套件
+### 1. 依赖检查与一键工作流 (`cargo xtask`)
+每次通过 `cargo xtask` 编译前会自动运行 `cargo machete` 检查未使用的冗余依赖（安装：`cargo install cargo-machete --locked`），发现冗余会拦截并提示使用 `--fix-deps` 或 `cargo xtask deps fix` 自动移除：
 ```bash
-# 运行核心协议库与流协议测试
-cargo test --package arinc429-core
+# 仅检查/自动清理冗余依赖
+cargo xtask deps check
+cargo xtask deps fix
 
-# 运行上位机调度器、CVT 与流控集成测试
-cargo test --package pico429
+# 跑核心协议库、上位机与 xtask 测试
+cargo xtask host test
+# 纯 CLI 快速编译（跳过 MCP 依赖 rmcp/schemars/chrono）
+cargo xtask host build --no-mcp
+# 或直接运行：
+cargo test --package arinc429-core --package pico429 --package xtask
 ```
 
-### 2. 编译与生成 UF2 固件
+### 2. 固件编译与烧录（自动区分有调试 / 无调试）
+`xtask` 按构建类型自动选择调试开关：**`dev` 默认开启 `debug-rtt` (SWD + RTT)**，**`release` 默认无调试 (量产净版)**，且均可通过 `--debug-rtt` / `--no-debug` 显式覆盖：
 ```bash
-# 1. 交叉编译 Release 固件
-cargo build --package pico-429-firmware --target thumbv8m.main-none-eabihf --release
+# [有调试] dev 快速编译并经由 probe-rs (SWD) 烧录 + 查看 RTT 实时日志
+cargo xtask fw debug
 
-# 2. 转换为 Pico 2 识别的 UF2 格式
-picotool uf2 convert target/thumbv8m.main-none-eabihf/release/pico-429-firmware -t elf pico429.uf2
+# [无调试] release 编译 + 软件触发 pico429 bootsel 免按键进 BOOTSEL + picotool 烧录并重启
+cargo xtask fw flash
+
+# 仅编译（支持 --uf2 生成 pico429.uf2 / pico429-debug.uf2）
+cargo xtask fw build                  # dev + debug-rtt
+cargo xtask fw build --release --uf2  # release + no-debug + 生成 UF2
 ```
-按住 Pico 2 W 上的 **BOOTSEL** 按钮插入 USB，将 `pico429.uf2` 拖入弹出的 U 盘盘符完成烧录。
+> 若不使用 `xtask` 手动编译：
+> ```bash
+> cargo build --package pico-429-firmware --target thumbv8m.main-none-eabihf --release
+> picotool uf2 convert target/thumbv8m.main-none-eabihf/release/pico-429-firmware -t elf pico429.uf2
+> ```
+> 按住 Pico 2 W 上的 **BOOTSEL** 按钮插入 USB，将 `pico429.uf2` 拖入弹出的 U 盘盘符完成烧录（已运行本固件时亦可先执行 `pico429 bootsel` 软件重启进 BOOTSEL）。
 
 ### 3. 安装与使用纯 Rust 上位机 (`pico429`)
 

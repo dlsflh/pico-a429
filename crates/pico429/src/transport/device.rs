@@ -40,7 +40,7 @@ struct WinTimerGuard;
 impl WinTimerGuard {
     fn new() -> Self {
         unsafe {
-            windows::Win32::Media::timeBeginPeriod(1);
+            windows_sys::Win32::Media::timeBeginPeriod(1);
         }
         Self
     }
@@ -50,7 +50,7 @@ impl WinTimerGuard {
 impl Drop for WinTimerGuard {
     fn drop(&mut self) {
         unsafe {
-            windows::Win32::Media::timeEndPeriod(1);
+            windows_sys::Win32::Media::timeEndPeriod(1);
         }
     }
 }
@@ -552,6 +552,18 @@ impl DeviceManager {
             0,
             opcodes::SET_OPERATING_MODE,
             mode as u32,
+            0,
+            Duration::from_millis(500),
+        )
+        .await?;
+        Ok(())
+    }
+
+    pub async fn reboot_to_bootsel(&self) -> Result<()> {
+        self.send_command(
+            0,
+            opcodes::REBOOT_TO_BOOTSEL,
+            0,
             0,
             Duration::from_millis(500),
         )

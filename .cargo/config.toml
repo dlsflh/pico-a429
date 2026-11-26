@@ -1,13 +1,15 @@
 [target."thumbv8m.main-none-eabihf"]
-runner = 'probe-rs run --chip RP235x --protocol swd --speed 1000 --probe "04d8:00df-2:ATK 20190528"'
+runner = "probe-rs run --chip RP2350 --protocol swd --speed 1000"
 rustflags = [
     "-C", "link-arg=-Tlink.x",
-    "-C", "link-arg=-Tdefmt.x",
     "-C", "target-cpu=cortex-m33",
 ]
 
 [target."x86_64-pc-windows-gnu"]
 linker = "rust-lld"
+
+[alias]
+xtask = "run --package xtask --"
 
 [env]
 DEFMT_LOG = "debug"

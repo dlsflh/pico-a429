@@ -3,6 +3,7 @@ members = [
     "crates/arinc429-core",
     "crates/firmware",
     "crates/pico429",
+    "xtask",
 ]
 default-members = ["crates/pico429"]
 resolver = "2"
@@ -11,20 +12,48 @@ resolver = "2"
 # 1. 调试与开发 Profile (针对日常迭代、单步调试与快速验证优化)
 # -----------------------------------------------------------------------------
 [profile.dev]
-opt-level = 1               # 开启基础指令级优化，防止未优化的 Embassy 状态机/时钟堆积膨胀
-debug = 2                   # 完整保留 DWARF 调试符号与行号信息，供 probe-rs 和 GDB 单步调试
-debug-assertions = true     # 保留运行时溢出与切片越界安全断言
-overflow-checks = true      # 开启数学运算溢出拦截
-codegen-units = 256         # 多核并行分片编译，大幅缩短单次编译耗时
-incremental = true          # 开启增量编译缓存，二次构建秒级完成
+opt-level = 1                   # 开启基础指令级优化，防止未优化的 Embassy 状态机/时钟堆积膨胀
+debug = "line-tables-only"      # 仅保留行号表（加速链接与减小体积；defmt 不依赖 DWARF，如需完整变量调试可传 --full-dwarf）
+debug-assertions = true         # 保留运行时溢出与切片越界安全断言
+overflow-checks = true          # 开启数学运算溢出拦截
+codegen-units = 256             # 多核并行分片编译，大幅缩短单次编译耗时
+incremental = true              # 开启增量编译缓存，二次构建秒级完成
 
 # -----------------------------------------------------------------------------
-# 2. 依赖项编译缓存加速策略 (针对第三方依赖进行高级优化与缓存固化)
+# 2. 依赖项编译缓存加速策略 (宿主机 0 优化极速编译，嵌入式实时栈按需开 O2)
 # -----------------------------------------------------------------------------
-# 对所有第三方外部依赖库 (如 embassy-rp, cyw43, smoltcp, cortex-m 等) 启用高效优化
-# 这样第三方大库在首次构建后被作为优化产物永久缓存，后续业务代码修改重编译时，
-# 只需重编译自身极少量的代码并快速链接，避免每次受庞大的网络栈拖慢！
+# 宿主机海量依赖 (rmcp, clap, schemars, tokio 等) 在 dev 下保持 opt-level = 0，避免冷编译跑全量 LLVM -O2；
+# 仅对单片机固件的 Embassy 异步调度与核心协议库开启 opt-level = 2，兼顾 Flash/RAM 体积与实时性能。
 [profile.dev.package."*"]
+opt-level = 0
+
+[profile.dev.package.arinc429-core]
+opt-level = 2
+[profile.dev.package.cortex-m]
+opt-level = 2
+[profile.dev.package.embassy-embedded-hal]
+opt-level = 2
+[profile.dev.package.embassy-executor]
+opt-level = 2
+[profile.dev.package.embassy-futures]
+opt-level = 2
+[profile.dev.package.embassy-hal-internal]
+opt-level = 2
+[profile.dev.package.embassy-rp]
+opt-level = 2
+[profile.dev.package.embassy-sync]
+opt-level = 2
+[profile.dev.package.embassy-time]
+opt-level = 2
+[profile.dev.package.embassy-time-driver]
+opt-level = 2
+[profile.dev.package.embassy-time-queue-utils]
+opt-level = 2
+[profile.dev.package.embassy-usb]
+opt-level = 2
+[profile.dev.package.embassy-usb-driver]
+opt-level = 2
+[profile.dev.package.fixed]
 opt-level = 2
 
 # 强制宿主机编译期构建脚本与过程宏使用 opt-level = 0 极速构建，跳过 PC 端无意义的深度优化

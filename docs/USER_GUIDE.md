@@ -6,19 +6,48 @@
 
 ## 一、 固件编译与烧录
 
-### 1. 编译生成 UF2 镜像
+推荐直接使用内置的 `cargo xtask` 工作流（纯标准库零依赖，每次编译前自动执行 `cargo machete` 冗余依赖检查）：
+
+### 1. `cargo xtask` 快捷编译与烧录（推荐）
+* **有调试模式（SWD + RTT，`dev` 默认开启 `debug-rtt`）**：
+  ```bash
+  # dev 快速编译并通过 probe-rs 烧录且挂载 RTT 实时日志（可用 --probe 指定探针）
+  cargo xtask fw debug
+  # 若需在 release 优化下联调 RTT 时序：
+  cargo xtask fw debug --release
+  ```
+* **无调试模式（量产净版，`release` 默认关闭 `debug-rtt`，无 RTT 阻塞风险）**：
+  ```bash
+  # 自动编译 release + 尝试触发 pico429 bootsel 免按键进 BOOTSEL + picotool load -x 烧录重启
+  cargo xtask fw flash
+  # 仅编译并生成 pico429.uf2：
+  cargo xtask fw build --release --uf2
+  ```
+* **宿主机 CLI/MCP 编译与测试（支持 `--no-mcp` 跳过 MCP 重型依赖加速开发编译）**：
+  ```bash
+  cargo xtask host build --no-mcp  # 纯串口 CLI 快速构建（不含 rmcp/schemars/chrono）
+  cargo xtask host test            # 含 MCP 全量测试
+  cargo xtask host install         # 安装含 MCP 的完整 pico429 到全局
+  ```
+* **冗余依赖检查与自动清理**：
+  ```bash
+  cargo xtask deps check   # 扫描未使用的直接依赖
+  cargo xtask deps fix     # 自动从 Cargo.toml 移除冗余依赖（或在编译命令后加 --fix-deps）
+  ```
+
+### 2. 手动编译与 BOOTSEL 烧录
 固件采用 Rust `thumbv8m.main-none-eabihf` 交叉编译，并使用 `picotool` 转换为 UF2 固件：
 ```bash
-# 1. 编译 Release 优化固件
+# 1. 编译 Release 无调试优化固件（如需 RTT 调试请加 --features debug-rtt）
 cargo build --package pico-429-firmware --target thumbv8m.main-none-eabihf --release
 
 # 2. 转换为 Pico 2 识别的 UF2 格式 (picotool 必须使用 -t elf 显式指定输入文件类型)
 picotool uf2 convert target/thumbv8m.main-none-eabihf/release/pico-429-firmware -t elf pico429.uf2
 ```
 
-### 2. 烧录固件
-1. 按住 Pico 2 W 板载 **BOOTSEL** 按钮插入 USB，电脑将挂载为 `RPI-RP2` 大容量存储磁盘；
-2. 将生成的 `pico429.uf2` 拖入该磁盘，芯片自动重启并进入默认安全基态。
+### 3. 烧录固件
+1. 若设备已运行本固件，可直接执行 `pico429 bootsel` 软件切入 BOOTSEL；或按住 Pico 2 W 板载 **BOOTSEL** 按钮插入 USB，电脑将挂载为 `RPI-RP2` 大容量存储磁盘；
+2. 运行 `picotool load -t elf target/thumbv8m.main-none-eabihf/release/pico-429-firmware -x`（或将生成的 `pico429.uf2` 拖入该磁盘），芯片自动重启并进入默认安全基态。
 
 ---
 
