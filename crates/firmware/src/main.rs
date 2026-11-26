@@ -119,7 +119,7 @@ async fn main(spawner: Spawner) {
     }
 
     // 3. 初始化 3 个硬件 PIO 模块 (PIO0, PIO1, PIO2 对应 12 个物理通道)
-    // 每个 PIO 仅装载一次 TX (11字) 与 RX (20字) 微代码 (31/32字常驻)
+    // 每个 PIO 仅装载一次 TX (10字) 与 RX (22字) 微代码 (32/32字常驻)
     let Pio {
         common: mut c0,
         sm0: sm0_0,
