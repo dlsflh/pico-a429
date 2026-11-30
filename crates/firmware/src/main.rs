@@ -15,11 +15,10 @@ fn panic(_info: &core::panic::PanicInfo) -> ! {
     }
 }
 
-pub mod channel;
-pub mod driver;
-pub mod flash_storage;
-pub mod pio_programs;
-pub mod usb_service;
+mod channel;
+mod driver;
+mod pio_programs;
+mod usb_service;
 
 use embassy_executor::Spawner;
 use embassy_rp::bind_interrupts;
@@ -31,25 +30,27 @@ use embassy_usb::Builder;
 use embassy_usb::class::cdc_acm::{CdcAcmClass, State};
 
 use arinc429_core::baud::ArincSpeed;
-use arinc429_core::filter::LabelFilter;
 
-use crate::channel::ChannelDirection;
+use crate::channel::{ChannelDirection, CyclicTable};
 use crate::driver::ChannelDevice;
-use crate::flash_storage::{FLASH_MGR, FlashProfileManager};
+use crate::driver::device::PioIrq1Handler;
 use crate::usb_service::{cmd_dispatch_task, usb_cdc_rx_task, usb_cdc_tx_task, usb_task};
 
 bind_interrupts!(struct Irqs {
     USBCTRL_IRQ => embassy_rp::usb::InterruptHandler<USB>;
     PIO0_IRQ_0 => embassy_rp::pio::InterruptHandler<PIO0>;
+    PIO0_IRQ_1 => PioIrq1Handler<0>;
     PIO1_IRQ_0 => embassy_rp::pio::InterruptHandler<PIO1>;
+    PIO1_IRQ_1 => PioIrq1Handler<1>;
     PIO2_IRQ_0 => embassy_rp::pio::InterruptHandler<PIO2>;
+    PIO2_IRQ_1 => PioIrq1Handler<2>;
 });
 
 macro_rules! define_channel_task {
     ($fn_name:ident, $pio:ident, $sm:literal) => {
         #[embassy_executor::task]
-        async fn $fn_name(channel_id: u8, mut dev: ChannelDevice<'static, $pio, $sm>) {
-            dev.run(channel_id).await;
+        async fn $fn_name(mut dev: ChannelDevice<'static, $pio, $sm>) {
+            dev.run().await;
         }
     };
 }
@@ -84,7 +85,6 @@ async fn main(spawner: Spawner) {
     config.serial_number = Some("429-012");
     config.max_power = 100;
     config.max_packet_size_0 = 64;
-    // config.bcd_usb = UsbVersion::Two; // 恢复为 embassy-usb 0.6.0 默认值 (UsbVersion::TwoOne, USB 2.1)
 
     static CONFIG_DESCRIPTOR: static_cell::StaticCell<[u8; 256]> = static_cell::StaticCell::new();
     static BOS_DESCRIPTOR: static_cell::StaticCell<[u8; 256]> = static_cell::StaticCell::new();
@@ -110,16 +110,19 @@ async fn main(spawner: Spawner) {
     spawner.spawn(cmd_dispatch_task().unwrap());
     spawner.spawn(usb_cdc_tx_task(sender, control).unwrap());
 
-    // 2. 初始化 Flash 配置管理器与开机自启动 Profile 槽位检测 (零开销内存映射只读)
-    let mgr = FlashProfileManager::new();
-    let boot_slot = mgr.get_boot_slot();
-    {
-        let mut guard = FLASH_MGR.lock().await;
-        *guard = Some(mgr);
-    }
-
-    // 3. 初始化 3 个硬件 PIO 模块 (PIO0, PIO1, PIO2 对应 12 个物理通道)
+    // 2. 初始化 3 个硬件 PIO 模块 (PIO0, PIO1, PIO2 对应 12 个物理通道)
     // 每个 PIO 仅装载一次 TX (10字) 与 RX (22字) 微代码 (32/32字常驻)
+    {
+        use embassy_rp::interrupt::typelevel::Interrupt;
+        embassy_rp::interrupt::typelevel::PIO0_IRQ_1::unpend();
+        embassy_rp::interrupt::typelevel::PIO1_IRQ_1::unpend();
+        embassy_rp::interrupt::typelevel::PIO2_IRQ_1::unpend();
+        unsafe {
+            embassy_rp::interrupt::typelevel::PIO0_IRQ_1::enable();
+            embassy_rp::interrupt::typelevel::PIO1_IRQ_1::enable();
+            embassy_rp::interrupt::typelevel::PIO2_IRQ_1::enable();
+        }
+    }
     let Pio {
         common: mut c0,
         sm0: sm0_0,
@@ -172,21 +175,27 @@ async fn main(spawner: Spawner) {
 
     macro_rules! spawn_channels {
         ($spawner:expr, $common:expr, $tx_prog:expr, $rx_prog:expr, [
-            $(($task:ident, $ch:expr, $sm:expr, $pin_a:expr, $pin_b:expr, $dir:expr)),* $(,)?
+            $(($task:ident, $ch:expr, $sm:expr, $pin_a:expr, $pin_b:expr)),* $(,)?
         ]) => {
             $(
+                let cyclic_table = {
+                    static CYCLIC_TABLE: static_cell::ConstStaticCell<CyclicTable> =
+                        static_cell::ConstStaticCell::new(CyclicTable::new());
+                    CYCLIC_TABLE.take()
+                };
                 let dev = ChannelDevice::new(
+                    $ch,
                     &mut $common,
                     $sm,
                     $pin_a,
                     $pin_b,
                     $tx_prog,
                     $rx_prog,
-                    $dir,
+                    ChannelDirection::Disabled,
                     ArincSpeed::High100k,
-                    LabelFilter::new_accept_all(),
+                    cyclic_table,
                 );
-                $spawner.spawn($task($ch, dev).unwrap());
+                $spawner.spawn($task(dev).unwrap());
             )*
         };
     }
@@ -198,38 +207,10 @@ async fn main(spawner: Spawner) {
         tx_0,
         rx_0,
         [
-            (
-                channel_0_task,
-                0,
-                sm0_0,
-                p.PIN_0,
-                p.PIN_1,
-                ChannelDirection::Disabled
-            ),
-            (
-                channel_1_task,
-                1,
-                sm0_1,
-                p.PIN_2,
-                p.PIN_3,
-                ChannelDirection::Disabled
-            ),
-            (
-                channel_2_task,
-                2,
-                sm0_2,
-                p.PIN_4,
-                p.PIN_5,
-                ChannelDirection::Disabled
-            ),
-            (
-                channel_3_task,
-                3,
-                sm0_3,
-                p.PIN_6,
-                p.PIN_7,
-                ChannelDirection::Disabled
-            ),
+            (channel_0_task, 0, sm0_0, p.PIN_0, p.PIN_1),
+            (channel_1_task, 1, sm0_1, p.PIN_2, p.PIN_3),
+            (channel_2_task, 2, sm0_2, p.PIN_4, p.PIN_5),
+            (channel_3_task, 3, sm0_3, p.PIN_6, p.PIN_7),
         ]
     );
 
@@ -239,38 +220,10 @@ async fn main(spawner: Spawner) {
         tx_1,
         rx_1,
         [
-            (
-                channel_4_task,
-                4,
-                sm1_0,
-                p.PIN_8,
-                p.PIN_9,
-                ChannelDirection::Disabled
-            ),
-            (
-                channel_5_task,
-                5,
-                sm1_1,
-                p.PIN_10,
-                p.PIN_11,
-                ChannelDirection::Disabled
-            ),
-            (
-                channel_6_task,
-                6,
-                sm1_2,
-                p.PIN_12,
-                p.PIN_13,
-                ChannelDirection::Disabled
-            ),
-            (
-                channel_7_task,
-                7,
-                sm1_3,
-                p.PIN_14,
-                p.PIN_15,
-                ChannelDirection::Disabled
-            ),
+            (channel_4_task, 4, sm1_0, p.PIN_8, p.PIN_9),
+            (channel_5_task, 5, sm1_1, p.PIN_10, p.PIN_11),
+            (channel_6_task, 6, sm1_2, p.PIN_12, p.PIN_13),
+            (channel_7_task, 7, sm1_3, p.PIN_14, p.PIN_15),
         ]
     );
 
@@ -280,53 +233,12 @@ async fn main(spawner: Spawner) {
         tx_2,
         rx_2,
         [
-            (
-                channel_8_task,
-                8,
-                sm2_0,
-                p.PIN_16,
-                p.PIN_17,
-                ChannelDirection::Disabled
-            ),
-            (
-                channel_9_task,
-                9,
-                sm2_1,
-                p.PIN_18,
-                p.PIN_19,
-                ChannelDirection::Disabled
-            ),
-            (
-                channel_10_task,
-                10,
-                sm2_2,
-                p.PIN_20,
-                p.PIN_21,
-                ChannelDirection::Disabled
-            ),
-            (
-                channel_11_task,
-                11,
-                sm2_3,
-                p.PIN_26,
-                p.PIN_27,
-                ChannelDirection::Disabled
-            ),
+            (channel_8_task, 8, sm2_0, p.PIN_16, p.PIN_17),
+            (channel_9_task, 9, sm2_1, p.PIN_18, p.PIN_19),
+            (channel_10_task, 10, sm2_2, p.PIN_20, p.PIN_21),
+            (channel_11_task, 11, sm2_3, p.PIN_26, p.PIN_27),
         ]
     );
-
-    // 4. 若 Flash 中存在指定的开机自启动 Profile，则原子加载并激活为 Operational 模式
-    if let Some(slot) = boot_slot {
-        let mut guard = FLASH_MGR.lock().await;
-        #[allow(clippy::collapsible_if)]
-        if let Some(ref mut m) = *guard {
-            if let Ok(record) = m.load_profile(slot) {
-                crate::channel::set_operating_mode(crate::channel::OperatingMode::Operational);
-                crate::channel::apply_profile(&record).await;
-            }
-        }
-    }
-    // 否则：保持全部 12 通道处于 Disabled 静默基态，固件处于 Config 模式等待上位机配置指令
 
     // 保持 main 任务挂起，防止 common 等硬件资源被析构或释放
     core::future::pending::<()>().await;

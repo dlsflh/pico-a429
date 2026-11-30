@@ -11,17 +11,17 @@
    - **32/32 指令常驻共存**：TX 微码（10 条）与 RX 微码（22 条，含 `0b11` 双高故障硬件拦截）一次性装入每块 PIO 内存，支持运行时动态切换任意通道为 `TX` / `RX` / `DISABLED`；
    - 硬件固化 4-bit 字间隙（80 PIO 周期）与双速率分频（**100 kbps** 高速 / **12.5 kbps** 低速）；
    - 纯硬件 8 字深级联 FIFO + 中断 `.await` 驱动，消除 DMA 对齐约束与总线竞态。
-2. **16 字节对称二进制协议与 $O(1)$ 硬件过滤**
+2. **16 字节对称二进制协议与 O(1) 硬件过滤**
    - USB CDC-ACM 全双工 16 字节定长二进制帧（`BinaryFrame`，4 帧完美对齐 64B USB 包）+ 半字节查表 CRC16-CCITT；
-   - 每通道内置 256-bit（32B RAM）硬件 Label 位图过滤器，支持全放行、白名单、黑名单；
+   - 每通道内置 256-bit（32B RAM）锁无关 `pass_mask` 硬件位图过滤（`1 = 放行`），由上位机从 TOML 声明文件编译并原子提交至固件；
    - 固件零堆内存分配，确定性单核调度。
-3. **安全基态与 A/B 双扇区 Flash 持久化**
-   - 默认上电进入 **Config 安全模式**，12 通道高阻弱下拉静默、PIO 停用，配合指令/协程/硬件三重联锁杜绝杂散脉冲；
-   - 片上 4 槽位 A/B Ping-Pong 掉电原子持久化，支持配置开机自启动槽位（`boot_slot`）。
+3. **0 槽位无持久化与自主周期发送 (`CyclicTx`)**
+   - 上电固定全 12 路 `Disabled` 静默状态，无片上 Flash 残留配置；通过 `pico429 apply <file.toml>` 声明式下发全板配置（默认自动激活，可加 `--paused` 保持 `Paused`）；
+   - 每个 `TX` 通道严格互斥运行于 `FreeTx` 或 `CyclicTx`（每通道最多 `128` 槽位，722 PIO 周期精确时序 + `<= 1` 字在途门控防优先级反转 + `O(log N)` 最小堆与按周期升序错峰），支持 `apply` 后关闭串口（VBUS 供电）或外接 `VSYS` 拔线脱机持续发波，以及 `pico429 update` 无断流热更新。
 4. **纯 Rust 高吞吐上位机 + 原生 MCP 服务（`crates/pico429`）**
-   - 基于信用额度的闭环动态流控，支撑 100 kbps 物理线速（约 **2,777 words/s**）连续发流不丢包；
+   - 基于信用额度的闭环动态流控，支撑 100 kbps 物理线速（约 **2,770 words/s**）连续发流不丢包；
    - 12 × 256 零锁原子当前值表（CVT）与 32,768 深度环形历史缓冲；
-   - 内置 **10 项 MCP 原子工具**，支持 AI 助手直接执行状态监测、通道配置、流式发流与环回自检（可通过 `--no-mcp` 裁剪为轻量纯 CLI）。
+   - 内置 **12 项 MCP 原子工具**，支持 AI 助手直接执行状态监测、单通道或按角色启停控制、通道配置、流式发流与环回自检（可通过 `--no-mcp` 裁剪为轻量纯 CLI）。
 
 ---
 
@@ -43,7 +43,7 @@
 | **CH11** | `PIO2_SM3` | **GP26** (Pin 31) | **GP27** (Pin 32) | Disabled (静默) | High (100k) |
 
 > - Pico 2 物理 **Pin 30** 为硬件 `RUN`（复位脚），`GP23`–`GP25` 未引出至 40-pin 排针，因此 CH11 使用 `GP26` / `GP27`。
-> - **免芯片环回自测**：用杜邦线（建议串 220Ω 限流电阻）短接 `GP0 -> GP2`、`GP1 -> GP3`，即可运行 `pico429 bit --tx 0 --rx 1`。详见 [硬件手册](docs/HARDWARE_MANUAL.md)。
+> - **免芯片环回自测**：用杜邦线（建议串 220Ω 限流电阻）短接 `GP0 -> GP2`、`GP1 -> GP3`，即可运行 `pico429 bit --tx CH0 --rx CH1`。详见 [硬件手册](docs/HARDWARE_MANUAL.md)。
 
 ---
 
@@ -55,7 +55,7 @@ pico-429/
 ├── .cargo/config.toml         # thumbv8m 链接参数、probe-rs runner 与 xtask 别名
 ├── crates/
 │   ├── arinc429-core/         # no_std 核心协议库 (字编码、奇偶校验、位图过滤、16B 帧与 CRC16)
-│   ├── firmware/              # RP2350 Embassy 固件 (PIO 微码、12 通道驱动、A/B Flash、USB CDC)
+│   ├── firmware/              # RP2350 Embassy 固件 (PIO 微码、12 通道驱动、CyclicTx 调度器、USB CDC)
 │   └── pico429/               # 纯 Rust 上位机 CLI、高吞吐流控引擎、CVT 与可选 MCP 服务
 ├── xtask/                     # 零依赖自动化构建、cargo-machete 依赖检查与双模式烧录工具
 ├── profiles/                  # 12 通道 TOML 声明式配置模板
@@ -100,18 +100,22 @@ cargo xtask ci                         # 依赖扫描 + 测试 + 双模式固件
 ### 3. 上位机常用命令
 
 ```bash
-pico429 status                                          # 探测串口并查询 12 通道状态
-pico429 config mode run                                 # 切换至 Operational 模式（config 为静默模式）
-pico429 config channel 0 --dir tx --speed high --run    # 配置 CH0 为 100k TX 并激活运行
-pico429 config profile apply profiles/loopback_ch0_ch1.toml --slot 0  # 应用 TOML 并固化到 Flash 槽位 0
-pico429 bit --tx 0 --rx 1 --count 20                    # 硬件环回 BIT 自检
-pico429 send --channel 0 --label 310 --data 0x1234 --sdi 1 --ssm 3 --parity odd
-pico429 stream --channel 0 -n 10000 --speed high --data 0xE048D013
-pico429 listen --channel 1 -n 100                       # 实时监听总线上行帧
+pico429 status                                          # 探测串口并查询 12 通道状态 (Disabled/Paused/Active)
+pico429 set CH0 tx high                                 # 配置 CH0 为 100k TX（默认进 Paused 静默态）
+pico429 set CH1 rx high --run                           # 配置 CH1 为 100k RX 并一步激活为 Active
+pico429 run                                             # 激活全部已配置通道（支持 run tx / run rx / run CH0）
+pico429 stop CH0                                        # 立即清空 CH0 发送队列并暂停回 Paused
+pico429 reset                                           # 清空全部通道配置回 Disabled 并重置 pass_mask
+pico429 apply profiles/cyclic_bench.toml                # 下发 TOML 配置与周期表并立即激活 (加 --paused 保持静默)
+pico429 update -c CH0 --slot 0 --raw 0xE048D093         # 周期发送期间无断流原地热更新槽位载荷
+pico429 bit --tx CH0 --rx CH1 --count 20                # 硬件环回 BIT 自检
+pico429 send -c CH0 --label 310 --data 0x1234 --sdi 1 --ssm 3 --parity odd
+pico429 send -c CH0 --raw 0xE048D013 -n 10000           # 批量流控注入 (FreeTx 模式)
+pico429 listen -c CH1 -n 100                            # 实时监听总线上行帧
 pico429 bootsel                                         # 免按键软件重启进 USB BOOTSEL 模式
 ```
 
-### 4. 启动原生 MCP 服务器（10 项工具）
+### 4. 启动原生 MCP 服务器（12 项工具）
 
 在 Claude Desktop、Cursor 或 Antigravity 的 `mcpServers` 中配置（需已安装含默认 `mcp` 特性的 `pico429`）：
 
@@ -126,4 +130,4 @@ pico429 bootsel                                         # 免按键软件重启�
 }
 ```
 
-配置后 AI 助手即可直接调用设备状态查询、模式切换、通道配置、单字/流式发送、中止清队、环形缓冲读取、CVT 瞬时查询及闭环 BIT 自检等 **10 项硬件级工具**。
+配置后 AI 助手即可直接调用设备状态查询、单通道/按角色运行与启停重置、通道配置、单字/流式发送、中止清队、环形缓冲读取、CVT 瞬时查询及闭环 BIT 自检等 **12 项硬件级工具**。

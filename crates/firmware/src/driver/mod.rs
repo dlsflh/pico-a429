@@ -1,7 +1,7 @@
-pub mod device;
+pub(crate) mod device;
 
-pub use arinc429_core::baud::ArincSpeed;
-pub use device::ChannelDevice;
+pub(crate) use arinc429_core::baud::ArincSpeed;
+pub(crate) use device::ChannelDevice;
 
 use arinc429_core::baud::calculate_clkdiv_fixed;
 use fixed::FixedU32;

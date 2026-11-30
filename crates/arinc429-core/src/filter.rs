@@ -1,233 +1,154 @@
 //! ARINC 429 接收过滤模块 (no_std)
 //!
-//! 提供基于 256-bit 位图的高性能 O(1) Label 过滤引擎。
-//! 内存开销仅 32 字节，单周期无分支位运算完成命中判断。
+//! 提供基于 256-bit `pass_mask` 位图的 O(1) Label 过滤模型（`1 = 放行, 0 = 丢弃`）。
 
 use crate::label::Label;
 
-/// 过滤引擎错误枚举
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[cfg_attr(feature = "defmt", derive(defmt::Format))]
-pub enum FilterError {
-    /// 模式冲突错误：尝试在不兼容的模式下添加规则（例如在黑名单模式下调用允许白名单规则）
-    ModeMismatch {
-        current_mode: FilterMode,
-        attempted_rule: &'static str,
-    },
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[cfg_attr(feature = "defmt", derive(defmt::Format))]
-#[repr(u8)]
-pub enum FilterMode {
-    /// 全放行模式：接收所有到达的有效帧 (位图被忽略)
-    AcceptAll = 0,
-    /// 白名单模式：仅接收位图中允许的 Label
-    Whitelist = 1,
-    /// 黑名单模式：丢弃位图中指定的 Label，接收其余全部
-    Blacklist = 2,
-}
-
-impl FilterMode {
-    pub const fn from_u8(val: u8) -> Self {
-        match val {
-            1 => Self::Whitelist,
-            2 => Self::Blacklist,
-            _ => Self::AcceptAll,
-        }
-    }
-}
-
+/// 256-bit ARINC 429 接收 Label 放行位图 (`1 = pass, 0 = drop`)
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(feature = "defmt", derive(defmt::Format))]
 pub struct LabelFilter {
-    /// 256 位掩码，每个 bit 对应一个八进制 Label (0~255)
+    /// 每个 bit 对应一个八进制 Label (`0..=255`)，`1` 表示放行
     bitmap: [u32; 8],
-    /// 当前过滤模式
-    mode: FilterMode,
 }
 
 impl Default for LabelFilter {
     fn default() -> Self {
-        Self::new_accept_all()
+        Self::pass_all()
     }
 }
 
 impl LabelFilter {
-    /// 创建全放行过滤器
-    pub const fn new_accept_all() -> Self {
+    /// 创建全放行位图（全 `1`）
+    pub const fn pass_all() -> Self {
         Self {
-            bitmap: [0; 8],
-            mode: FilterMode::AcceptAll,
+            bitmap: [0xFFFF_FFFF; 8],
         }
     }
 
-    /// 创建白名单过滤器（默认全阻断，需通过 `allow_label` 添加）
-    pub const fn new_whitelist() -> Self {
-        Self {
-            bitmap: [0; 8],
-            mode: FilterMode::Whitelist,
-        }
+    /// 创建全屏蔽位图（全 `0`）
+    pub const fn drop_all() -> Self {
+        Self { bitmap: [0; 8] }
     }
 
-    /// 创建黑名单过滤器（默认全放行，需通过 `block_label` 添加黑名单）
-    pub const fn new_blacklist() -> Self {
-        Self {
-            bitmap: [0; 8],
-            mode: FilterMode::Blacklist,
-        }
+    /// 从 256-bit `pass_mask` 直接构建
+    pub const fn from_bitmap(bitmap: [u32; 8]) -> Self {
+        Self { bitmap }
     }
 
-    /// 获取当前模式
+    /// 从白名单 Label 集合编译为 `pass_mask`
+    pub fn from_allow_labels(labels: &[Label]) -> Self {
+        let mut filter = Self::drop_all();
+        for &label in labels {
+            filter.set_label(label, true);
+        }
+        filter
+    }
+
+    /// 从黑名单 Label 集合编译为 `pass_mask`
+    pub fn from_block_labels(labels: &[Label]) -> Self {
+        let mut filter = Self::pass_all();
+        for &label in labels {
+            filter.set_label(label, false);
+        }
+        filter
+    }
+
+    /// 设置或清除单个 Label 的放行位
     #[inline]
-    pub const fn mode(&self) -> FilterMode {
-        self.mode
+    pub fn set_label(&mut self, label: Label, pass: bool) {
+        let octal = label.to_octal();
+        let word_idx = (octal >> 5) as usize;
+        let bit_mask = 1u32 << (octal & 31);
+        if pass {
+            self.bitmap[word_idx] |= bit_mask;
+        } else {
+            self.bitmap[word_idx] &= !bit_mask;
+        }
     }
 
-    /// 获取底层 256 位掩码
+    /// 获取底层 256-bit `pass_mask`
     #[inline]
     pub const fn bitmap(&self) -> [u32; 8] {
         self.bitmap
     }
 
-    /// 从模式与位图直接构建过滤器
-    pub const fn from_raw(mode: FilterMode, bitmap: [u32; 8]) -> Self {
-        Self { bitmap, mode }
+    /// 判断是否为默认全放行位图
+    #[inline]
+    pub fn is_pass_all(&self) -> bool {
+        self.bitmap == [0xFFFF_FFFF; 8]
     }
 
-    /// 允许指定八进制 Label
-    pub fn allow_label(&mut self, label: Label) -> Result<(), FilterError> {
-        match self.mode {
-            FilterMode::AcceptAll => {
-                self.bitmap = [0; 8];
-                self.mode = FilterMode::Whitelist;
-                self.add_label_rule(label);
-                Ok(())
-            }
-            FilterMode::Whitelist => {
-                self.add_label_rule(label);
-                Ok(())
-            }
-            FilterMode::Blacklist => Err(FilterError::ModeMismatch {
-                current_mode: FilterMode::Blacklist,
-                attempted_rule: "allow_label",
-            }),
-        }
+    /// 统计允许放行的 Label 数量 (`0..=256`)
+    pub fn pass_count(&self) -> u32 {
+        self.bitmap.iter().map(|w| w.count_ones()).sum()
     }
 
-    /// 封锁指定八进制 Label
-    pub fn block_label(&mut self, label: Label) -> Result<(), FilterError> {
-        match self.mode {
-            FilterMode::AcceptAll => {
-                self.bitmap = [0; 8];
-                self.mode = FilterMode::Blacklist;
-                self.add_label_rule(label);
-                Ok(())
-            }
-            FilterMode::Blacklist => {
-                self.add_label_rule(label);
-                Ok(())
-            }
-            FilterMode::Whitelist => Err(FilterError::ModeMismatch {
-                current_mode: FilterMode::Whitelist,
-                attempted_rule: "block_label",
-            }),
-        }
-    }
-
-    /// 直接向位图中置位 Label 规则 (不改变当前 mode)
-    pub fn add_label_rule(&mut self, label: Label) {
-        let octal = label.to_octal();
-        let word_idx = (octal / 32) as usize;
-        let bit_idx = octal % 32;
-        self.bitmap[word_idx] |= 1 << bit_idx;
-    }
-
-    /// 完全重置为默认出厂全放行模式 (AcceptAll, 规则清零)
-    pub fn reset(&mut self) {
-        self.bitmap = [0; 8];
-        self.mode = FilterMode::AcceptAll;
-    }
-
-    /// 高性能判断一个到达的 (label, parity_valid) 帧是否应被接收
-    ///
-    /// 注意：Label 过滤器专注于八进制标号路由，物理奇偶校验错误字在全放行与白名单命中时均允许透传至上位机分析仪以供监控告警
+    /// O(1) 判断给定 Label 是否放行
     #[inline(always)]
-    pub fn matches(&self, label: Label, _parity_valid: bool) -> bool {
-        match self.mode {
-            FilterMode::AcceptAll => true,
-            FilterMode::Whitelist => {
-                let octal = label.to_octal();
-                let word_idx = (octal / 32) as usize;
-                let bit_idx = octal % 32;
-                (self.bitmap[word_idx] & (1 << bit_idx)) != 0
-            }
-            FilterMode::Blacklist => {
-                let octal = label.to_octal();
-                let word_idx = (octal / 32) as usize;
-                let bit_idx = octal % 32;
-                (self.bitmap[word_idx] & (1 << bit_idx)) == 0
-            }
-        }
+    pub fn matches(&self, label: Label) -> bool {
+        let octal = label.to_octal();
+        let word_idx = (octal >> 5) as usize;
+        let bit_idx = octal & 31;
+        (self.bitmap[word_idx] & (1u32 << bit_idx)) != 0
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::word::ArincWord;
 
     #[test]
-    fn test_accept_all_filter() {
-        let filter = LabelFilter::new_accept_all();
-        assert!(filter.matches(Label::from_octal(0o310), true));
-        assert!(filter.matches(Label::from_octal(0o203), true));
-        // 全放行模式下允许透传校验错误帧，供上位机监控捕获并警报
-        assert!(filter.matches(Label::from_octal(0o310), false));
+    fn test_pass_all_and_drop_all() {
+        let all = LabelFilter::pass_all();
+        assert!(all.is_pass_all());
+        assert_eq!(all.pass_count(), 256);
+        assert!(all.matches(Label::from_octal(0o000)));
+        assert!(all.matches(Label::from_octal(0o310)));
+        assert!(all.matches(Label::from_octal(0o377)));
+
+        let none = LabelFilter::drop_all();
+        assert!(!none.is_pass_all());
+        assert_eq!(none.pass_count(), 0);
+        assert!(!none.matches(Label::from_octal(0o000)));
+        assert!(!none.matches(Label::from_octal(0o310)));
+        assert!(!none.matches(Label::from_octal(0o377)));
     }
 
     #[test]
-    fn test_whitelist_filter() {
-        let mut filter = LabelFilter::new_whitelist();
-        filter.allow_label(Label::from_octal(0o310)).unwrap();
-        filter.allow_label(Label::from_octal(0o203)).unwrap();
+    fn test_allow_and_block_compilation_boundaries() {
+        let allow = LabelFilter::from_allow_labels(&[
+            Label::from_octal(0o000),
+            Label::from_octal(0o203),
+            Label::from_octal(0o310),
+            Label::from_octal(0o377),
+        ]);
+        assert!(!allow.is_pass_all());
+        assert_eq!(allow.pass_count(), 4);
+        assert!(allow.matches(Label::from_octal(0o000)));
+        assert!(allow.matches(Label::from_octal(0o203)));
+        assert!(allow.matches(Label::from_octal(0o310)));
+        assert!(allow.matches(Label::from_octal(0o377)));
+        assert!(!allow.matches(Label::from_octal(0o100)));
 
-        assert!(filter.matches(Label::from_octal(0o310), true));
-        assert!(filter.matches(Label::from_octal(0o203), true));
-        assert!(!filter.matches(Label::from_octal(0o100), true)); // 未在白名单中
+        let block =
+            LabelFilter::from_block_labels(&[Label::from_octal(0o000), Label::from_octal(0o377)]);
+        assert!(!block.is_pass_all());
+        assert_eq!(block.pass_count(), 254);
+        assert!(!block.matches(Label::from_octal(0o000)));
+        assert!(block.matches(Label::from_octal(0o310)));
+        assert!(!block.matches(Label::from_octal(0o377)));
     }
 
     #[test]
-    fn test_blacklist_filter() {
-        let mut filter = LabelFilter::new_blacklist();
-        filter.block_label(Label::from_octal(0o377)).unwrap(); // 屏蔽高频广播
+    fn test_non_palindromic_raw_bus_word_bit_reversal_match() {
+        // 工程八进制 0o310 (0xC8) 在物理线 LSB 先入低字节为 0x13 (0o023)
+        let allow = LabelFilter::from_allow_labels(&[Label::from_octal(0o310)]);
+        let raw_310 = 0xE048_D000u32 | 0x13u32;
+        let raw_023 = 0xE048_D000u32 | 0xC8u32; // 总线 0xC8 对应八进制 0o023
 
-        assert!(filter.matches(Label::from_octal(0o310), true));
-        assert!(!filter.matches(Label::from_octal(0o377), true)); // 被黑名单过滤
-    }
-
-    #[test]
-    fn test_mode_transitions_and_fail_fast() {
-        let mut filter = LabelFilter::new_accept_all();
-        assert_eq!(filter.mode(), FilterMode::AcceptAll);
-
-        filter.allow_label(Label::from_octal(0o310)).unwrap();
-        assert_eq!(filter.mode(), FilterMode::Whitelist);
-        assert!(filter.matches(Label::from_octal(0o310), true));
-        assert!(!filter.matches(Label::from_octal(0o203), true));
-
-        // 在 Whitelist 模式下调用 block_label 拒绝静默清空规则，必须显式报错
-        assert!(filter.block_label(Label::from_octal(0o203)).is_err());
-        assert!(filter.matches(Label::from_octal(0o310), true));
-
-        filter.reset();
-        assert_eq!(filter.mode(), FilterMode::AcceptAll);
-        filter.block_label(Label::from_octal(0o203)).unwrap();
-        assert_eq!(filter.mode(), FilterMode::Blacklist);
-        assert!(filter.matches(Label::from_octal(0o310), true));
-        assert!(!filter.matches(Label::from_octal(0o203), true));
-
-        // 在 Blacklist 模式下调用 allow_label 同样必须显式报错
-        assert!(filter.allow_label(Label::from_octal(0o310)).is_err());
-        assert!(!filter.matches(Label::from_octal(0o203), true));
+        assert!(allow.matches(ArincWord::from_raw(raw_310).label()));
+        assert!(!allow.matches(ArincWord::from_raw(raw_023).label()));
     }
 }

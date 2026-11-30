@@ -75,3 +75,23 @@ strip = false               # 不剥离符号表，确保 probe-rs / defmt-print
 # 上位机 Rust 宿主执行端：启用最高速度优化以支撑 533 KB/s 全载荷吞吐
 [profile.release.package.pico429]
 opt-level = 3
+
+[workspace.lints.rust]
+dead_code = "warn"
+unreachable_pub = "warn"
+unused_imports = "warn"
+unused_qualifications = "warn"
+unused_must_use = "deny"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+dbg_macro = "warn"
+inefficient_to_string = "warn"
+manual_let_else = "warn"
+needless_pass_by_ref_mut = "warn"
+redundant_clone = "warn"
+redundant_else = "warn"
+todo = "warn"
+trivially_copy_pass_by_ref = "warn"
+unimplemented = "warn"
+unnested_or_patterns = "warn"

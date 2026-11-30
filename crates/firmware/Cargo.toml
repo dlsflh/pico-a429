@@ -21,7 +21,7 @@ embassy-sync = { version = "0.8.0" }
 embassy-futures = "0.1.2"
 embassy-executor = { version = "0.10.0", features = ["platform-cortex-m", "executor-thread"] }
 embassy-time = { version = "0.5.1" }
-embassy-rp = { version = "0.10.0", features = ["time-driver", "critical-section-impl", "rp235xa"] }
+embassy-rp = { version = "0.10.0", features = ["time-driver", "critical-section-impl", "rp235xa", "unstable-pac"] }
 embassy-usb = { version = "0.6.0", default-features = false }
 
 cortex-m = { version = "0.7", features = ["inline-asm"] }
@@ -37,3 +37,6 @@ arinc429-core = { path = "../arinc429-core" }
 
 [package.metadata.cargo-machete]
 ignored = ["cortex-m-rt"]
+
+[lints]
+workspace = true

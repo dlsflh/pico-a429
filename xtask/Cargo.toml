@@ -4,3 +4,6 @@ version = "0.1.0"
 edition = "2024"
 publish = false
 description = "Zero-dependency build, dependency hygiene, debug, and flashing automation for pico-429"
+
+[lints]
+workspace = true

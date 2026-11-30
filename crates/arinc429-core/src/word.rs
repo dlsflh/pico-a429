@@ -78,12 +78,6 @@ impl ArincWord {
         ((self.0 >> 29) & 0x03) as u8
     }
 
-    /// 提取最高位奇偶校验位 (Bit 32 / bit 31)
-    #[inline]
-    pub fn parity_bit(self) -> bool {
-        (self.0 & 0x8000_0000) != 0
-    }
-
     /// 校验当前字的奇校验（ARINC 429 标准奇校验）
     #[inline]
     pub fn is_parity_valid(self) -> bool {

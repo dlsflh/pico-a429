@@ -9,6 +9,11 @@
 //! - 12.5 kbps 目标 PIO 时钟: 250,000 Hz (250 kHz)
 //! - 脉冲宽度: 10 周期 (5.0 us)；归零宽度: 10 周期 (5.0 us)；严格保证 50.0% 占空比
 
+/// `CyclicTx` 带宽占用率定点数比例尺 (`1_000_000 = 100.0000%`)
+pub const CYCLIC_UTIL_SCALE: u64 = 1_000_000;
+/// `CyclicTx` 单通道最大准入总线占用率 (`950_000 = 95.0%`)
+pub const CYCLIC_MAX_UTIL_PPM: u64 = 950_000;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(feature = "defmt", derive(defmt::Format))]
 pub enum ArincSpeed {
@@ -33,6 +38,53 @@ impl ArincSpeed {
         match self {
             Self::High100k => 2_000_000,
             Self::Low12k5 => 250_000,
+        }
+    }
+
+    /// 从布尔标志构造速率 (`true` = 100 kbps, `false` = 12.5 kbps)
+    #[inline]
+    pub const fn from_high_speed(high_speed: bool) -> Self {
+        if high_speed {
+            Self::High100k
+        } else {
+            Self::Low12k5
+        }
+    }
+
+    /// 精确单字物理发送耗时 (us)，对应 `1 (pull) + 32×20 + 1 (set) + 16×5 (gap) = 722` 个 PIO 周期 (`36.1 bit`)
+    #[inline]
+    pub const fn word_time_us(self) -> u32 {
+        match self {
+            Self::High100k => 361,
+            Self::Low12k5 => 2888,
+        }
+    }
+
+    /// FreeTx 上位机流控窗口上限（词数）
+    #[inline]
+    pub const fn tx_credit_ceiling(self) -> u32 {
+        match self {
+            Self::High100k => 256,
+            Self::Low12k5 => 32,
+        }
+    }
+
+    /// 物理线全速率上限 (words/s)
+    #[inline]
+    pub const fn line_rate_hz(self) -> u32 {
+        match self {
+            Self::High100k => 2770,
+            Self::Low12k5 => 346,
+        }
+    }
+
+    /// 计算单条周期发送字占用的整数带宽百万分比 (`ppm`，向上取整)
+    #[inline]
+    pub const fn cyclic_entry_util_ppm(self, period_us: u32) -> u64 {
+        if period_us == 0 {
+            u64::MAX
+        } else {
+            (self.word_time_us() as u64 * CYCLIC_UTIL_SCALE).div_ceil(period_us as u64)
         }
     }
 }
@@ -95,5 +147,30 @@ mod tests {
             );
             assert!((actual_12k5 - 12_500.0).abs() < 125.0);
         }
+    }
+
+    #[test]
+    fn test_cyclic_bandwidth_ppm_boundaries() {
+        assert_eq!(ArincSpeed::High100k.word_time_us(), 361);
+        assert_eq!(ArincSpeed::Low12k5.word_time_us(), 2888);
+        assert_eq!(ArincSpeed::from_high_speed(true).tx_credit_ceiling(), 256);
+        assert_eq!(ArincSpeed::from_high_speed(false).tx_credit_ceiling(), 32);
+        assert_eq!(ArincSpeed::High100k.line_rate_hz(), 2770);
+        assert_eq!(ArincSpeed::Low12k5.line_rate_hz(), 346);
+
+        // 361 * 1_000_000 / 380 == 950_000 (exact 95.0%)
+        assert_eq!(
+            ArincSpeed::High100k.cyclic_entry_util_ppm(380),
+            CYCLIC_MAX_UTIL_PPM
+        );
+        assert!(ArincSpeed::High100k.cyclic_entry_util_ppm(379) > CYCLIC_MAX_UTIL_PPM);
+
+        // 2888 * 1_000_000 / 3040 == 950_000 (exact 95.0%)
+        assert_eq!(
+            ArincSpeed::Low12k5.cyclic_entry_util_ppm(3040),
+            CYCLIC_MAX_UTIL_PPM
+        );
+        assert!(ArincSpeed::Low12k5.cyclic_entry_util_ppm(3039) > CYCLIC_MAX_UTIL_PPM);
+        assert_eq!(ArincSpeed::High100k.cyclic_entry_util_ppm(0), u64::MAX);
     }
 }

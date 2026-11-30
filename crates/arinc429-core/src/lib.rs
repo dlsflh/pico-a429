@@ -9,12 +9,12 @@ pub mod parity;
 pub mod protocol;
 pub mod word;
 
-pub use baud::{ArincSpeed, calculate_clkdiv_fixed};
-pub use filter::{FilterError, FilterMode, LabelFilter};
+pub use baud::{ArincSpeed, CYCLIC_MAX_UTIL_PPM, CYCLIC_UTIL_SCALE, calculate_clkdiv_fixed};
+pub use filter::LabelFilter;
 pub use label::Label;
 pub use parity::{ParityMode, check_parity};
 pub use protocol::{
-    BINARY_FRAME_LEN, BINARY_MAGIC, BinaryFrame, DecodeError, FilterAction, PROFILE_MAGIC,
-    PROFILE_RECORD_LEN, ProfileRecord, ack_status, flags, frame_types, opcodes, profile_sub_ops,
+    ALL_CHANNELS_ID, BINARY_FRAME_LEN, BINARY_MAGIC, BinaryFrame, CHANNEL_COUNT, DecodeError,
+    MAX_CYCLIC_PER_CH, ack_status, ctrl_actions, flags, frame_types, opcodes,
 };
 pub use word::ArincWord;

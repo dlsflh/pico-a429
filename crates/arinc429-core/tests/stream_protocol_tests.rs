@@ -63,7 +63,7 @@ fn test_stream_credit_frame_layout_and_codec() {
 fn test_abort_tx_cmd_req() {
     let channel = 2u8;
     let seq = 55u16;
-    let frame = BinaryFrame::new_cmd_abort_tx(channel, seq);
+    let frame = BinaryFrame::new_cmd_req(channel, opcodes::ABORT_TX, seq, 0, 0);
 
     assert_eq!(frame.frame_type, frame_types::CMD_REQ);
     assert_eq!(frame.channel, channel);
@@ -87,4 +87,52 @@ fn test_stream_frame_crc_corruption_rejection() {
     // Corrupt one bit in payload
     buf[7] ^= 0x04;
     assert!(find_frame_in_stream(&buf).is_none());
+}
+
+#[test]
+fn test_ctrl_channels_and_pass_mask_codec() {
+    use arinc429_core::protocol::{ALL_CHANNELS_ID, ack_status, ctrl_actions};
+
+    let run_cmd = BinaryFrame::new_cmd_req(0, opcodes::CTRL_CHANNELS, 7, 0x0005, ctrl_actions::RUN);
+    let mut raw = [0u8; BINARY_FRAME_LEN];
+    run_cmd.encode(&mut raw);
+    let decoded = BinaryFrame::decode(&raw).unwrap();
+    assert_eq!(decoded.opcode(), opcodes::CTRL_CHANNELS);
+    assert_eq!(decoded.payload_0, 0x0005);
+    assert_eq!(decoded.payload_1, ctrl_actions::RUN);
+
+    let reset_all = BinaryFrame::new_cmd_req(ALL_CHANNELS_ID, opcodes::RESET_PASS_MASK, 8, 0, 0);
+    reset_all.encode(&mut raw);
+    let decoded_reset = BinaryFrame::decode(&raw).unwrap();
+    assert_eq!(decoded_reset.channel, ALL_CHANNELS_ID);
+    assert_eq!(decoded_reset.opcode(), opcodes::RESET_PASS_MASK);
+
+    let chunk = BinaryFrame::new_cmd_req(3, opcodes::SET_PASS_MASK_2, 9, 0x1122_3344, 0x5566_7788);
+    chunk.encode(&mut raw);
+    let decoded_chunk = BinaryFrame::decode(&raw).unwrap();
+    assert_eq!(decoded_chunk.channel, 3);
+    assert_eq!(decoded_chunk.opcode() & 0x03, 2);
+    assert_eq!(decoded_chunk.payload_0, 0x1122_3344);
+    assert_eq!(decoded_chunk.payload_1, 0x5566_7788);
+
+    // CyclicTx protocol opcodes & ERR_CYCLIC_MODE roundtrip
+    for (ch, op, seq, p0, p1) in [
+        (0, opcodes::ADD_CYCLIC_TX, 11u16, 20_000u32, 0xE048_D013u32),
+        (0, opcodes::UPDATE_CYCLIC_TX, 12, 3, 0x8012_3401),
+        (0, opcodes::QUERY_CYCLIC_STATUS, 13, 0, 0),
+    ] {
+        let req = BinaryFrame::new_cmd_req(ch, op, seq, p0, p1);
+        req.encode(&mut raw);
+        let dec = BinaryFrame::decode(&raw).unwrap();
+        assert_eq!(dec.channel, ch);
+        assert_eq!(dec.opcode(), op);
+        assert_eq!(dec.seq_num, seq);
+        assert_eq!(dec.payload_0, p0);
+        assert_eq!(dec.payload_1, p1);
+    }
+
+    let ack = BinaryFrame::new_cmd_ack(0, ack_status::ERR_CYCLIC_MODE, 14, 0, 0);
+    ack.encode(&mut raw);
+    let dec_ack = BinaryFrame::decode(&raw).unwrap();
+    assert_eq!(dec_ack.ack_status(), ack_status::ERR_CYCLIC_MODE);
 }

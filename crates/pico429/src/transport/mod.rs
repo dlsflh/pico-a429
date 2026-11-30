@@ -1,5 +1,4 @@
-pub mod device;
-pub mod scheduler;
+pub(crate) mod device;
+pub(crate) mod scheduler;
 
-pub use device::DeviceManager;
-pub use scheduler::{CHANNEL_COUNT, ChannelScheduler, ChannelSpeed, StreamScheduler};
+pub(crate) use device::DeviceManager;

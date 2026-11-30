@@ -1,0 +1,25 @@
+# Pico-429 自主周期发送 (`CyclicTx`) 硬件环回示例配置
+# 硬件连线: 短接 GP0 (CH0 TX_A) -> GP2 (CH1 RX_A), GP1 (CH0 TX_B) -> GP3 (CH1 RX_B)
+# 应用后自动激活 CH0 与 CH1（可通过 `pico429 apply profiles/cyclic_bench.toml --paused` 保持静默）
+
+description = "CyclicTx Loopback Bench (CH0 50Hz+10Hz -> CH1 RX)"
+
+[channel.CH0]
+direction = "TX"
+speed = "high"
+
+# Slot 0: 高度基准字 (Label 0o310, 50 Hz)
+[[channel.CH0.cyclic]]
+raw = "0xE048D013"
+period_ms = 20
+
+# Slot 1: 混合导航字 (Label 0o203, 10 Hz)
+[[channel.CH0.cyclic]]
+raw = "0x60159DC1"
+period_ms = 100
+
+[channel.CH1]
+direction = "RX"
+speed = "high"
+filter_mode = "none"
+labels = []

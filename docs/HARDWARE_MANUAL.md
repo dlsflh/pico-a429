@@ -110,7 +110,7 @@ ARINC 429 使用 $78\,\Omega$ 屏蔽双绞线传输双极性归零码（BPRZ）�
 接线后运行以下命令即可完成 8 组基准向量及全速流式环回自检：
 
 ```bash
-pico429 bit --tx 0 --rx 1 --count 1000
+pico429 bit --tx CH0 --rx CH1 --count 1000
 ```
 
 > 建议串接 $100\,\Omega \sim 330\,\Omega$ 限流电阻，防止误将两侧同时配置为输出时损坏 GPIO。
@@ -119,7 +119,7 @@ pico429 bit --tx 0 --rx 1 --count 1000
 
 ## 六、 12 通道与 PIO 硬件映射总表
 
-每通道均可在软件运行时动态配置为 `TX`、`RX` 或 `DISABLED`（Config 模式下全部强置高阻弱下拉）：
+每通道均可在软件运行时动态配置为 `TX`、`RX` 或 `Disabled`（`Disabled` 与 `Paused` 状态下全部强置高阻弱下拉）：
 
 | 逻辑通道 | GPIO (Pin A / Pin B) | 物理排针 | PIO 状态机 |
 | :---: | :---: | :---: | :---: |

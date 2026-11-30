@@ -66,38 +66,36 @@ cargo run --release --package pico429 -- status
 
 ### 2. 核心子命令速查
 
+所有通道参数均强制使用大小写不敏感的 `CH0`–`CH11`（拒绝纯数字）。
+
 ```bash
-# 1. 状态查询与模式控制
-pico429 status
-pico429 config mode run                 # 切换至 Operational（激活物理总线）
-pico429 config mode config              # 切换至 Config（总线高阻静默）
+# 1. 状态查询与通道级启停重置（省略目标默认作用于全部 12 路；支持 tx/rx 或 CHx...）
+pico429 status                          # 查询全 12 路状态 (Disabled/Paused/Active) 与过滤标记
+pico429 status rx                       # 仅查询 RX 通道状态
+pico429 run                             # 激活全部已配置非 Disabled 通道进入 Active
+pico429 run tx                          # 仅激活已配置为 TX 的通道
+pico429 stop CH0 CH2                    # 立即停用 CH0/CH2 并清空待发队列回 Paused（保留配置）
+pico429 reset rx                        # 清空 RX 通道配置回 Disabled 并重置 pass_mask 为全放行
+pico429 reset                           # 清空全部 12 路回 Disabled
 
-# 2. 单通道配置与硬件 Label 过滤
-pico429 config channel 0 --dir tx --speed high
-pico429 config channel 1 --dir rx --speed low --run   # 配置后自动切入 Operational 模式
-pico429 config channel 2 --disable                    # 停用指定通道
+# 2. 通道配置（默认进入 Paused 静默态；加 --run 一步激活）
+pico429 set CH0 tx high                 # 配置 CH0 为 100k TX (Paused)
+pico429 set CH1 rx low --run            # 配置 CH1 为 12.5k RX 并立即激活 (Active)
+pico429 set CH2 disabled                # 停用指定通道
 
-pico429 config filter 1 --allow 310                   # CH1 白名单放行八进制 Label 310
-pico429 config filter 1 --block 377                   # CH1 黑名单屏蔽 Label 377
-pico429 config filter 1 --clear                       # 清除 CH1 过滤规则（恢复全放行）
+# 3. TOML 配置下发与脱机自主周期发送 (`CyclicTx`)
+pico429 apply profiles/cyclic_bench.toml         # 下发全板配置与周期表，并默认自动激活所有非 Disabled 通道
+pico429 apply profiles/cyclic_bench.toml --paused # 仅下发至 Paused 静默态，等待手动 `pico429 run`
+pico429 update -c CH0 --slot 0 --raw 0xE048D093  # 运行期原地热更新槽位 0 载荷（支持 --raw 或 -l/-d 编码）
 
-# 3. 片上 4 槽位 Flash Profile 管理 (槽位 0..3)
-pico429 config profile apply profiles/loopback_ch0_ch1.toml --slot 0
-pico429 config profile list                           # 列出 4 个槽位状态、Boot 标记、CRC16 与名称
-pico429 config profile save 0 --name "Bench_A"        # 保存当前运行时通道与过滤配置到槽位 0
-pico429 config profile load 0                         # 从槽位 0 加载并进入 Operational 模式
-pico429 config profile boot 0                         # 设槽位 0 为上电自启动配置
-pico429 config profile clear-boot                     # 清除开机自启动（上电保持 Config 静默基态）
-pico429 config profile clear 0                        # 擦除指定槽位
-
-# 4. 单字发送、高吞吐流式发送与监听
-pico429 send --channel 0 --label 310 --data 0x1234 --sdi 1 --ssm 3 --parity odd
-pico429 stream --channel 0 -n 10000 --speed high --data 0xE048D013
-pico429 listen --channel 1 -n 100 --timeout 10        # 省略 --channel 则同时监听全 12 通道
+# 4. 自由发送 (`FreeTx`) 与实时监听（发送通道必须处于 Active FreeTx）
+pico429 send -c CH0 --label 310 --data 0x1234 --sdi 1 --ssm 3 --parity odd
+pico429 send -c CH0 --raw 0xE048D013 -n 10000    # 批量流式注入（可选 --rate <HZ>，默认按硬件速率）
+pico429 listen -c CH1 -n 100 --timeout 10        # 省略 -c 则同时监听全 12 通道
 
 # 5. 硬件环回闭环自检 (BIT)
 # count <= 8 时验证 8 组基准航电向量；count > 8 时额外追加 count 帧全速流式闭环校验
-pico429 bit --tx 0 --rx 1 --speed high --count 1000
+pico429 bit --tx CH0 --rx CH1 --speed high --count 1000
 
 # 6. 软件切入 USB BOOTSEL 烧录模式
 pico429 bootsel
@@ -130,90 +128,85 @@ pico429 mcp serve
 }
 ```
 
-### 2. MCP 工具清单（10 项原子工具）
+### 2. MCP 工具清单（12 项原子工具）
 
-1. `pico429_get_status`：查询固件连通性、运行模式及 12 通道配置与收帧/溢出/奇偶错误统计。
-2. `pico429_set_operating_mode`：在 `config`（静默）与 `operational`（运行）模式间切换。
-3. `pico429_configure_channels`：批量配置指定通道方向、速率及可选运行模式。
-4. `pico429_send_word`：编码并发送单帧 ARINC 429 航电字（Label/Data/SDI/SSM/Parity）。
-5. `pico429_stream_send`：按信用流控持续注入字流；超出超时时间自动转后台任务继续执行。
-6. `pico429_stream_status`：查询后台流式发送任务的当前状态与已发字数。
-7. `pico429_abort_stream`：中止通道发流任务并向固件下发 `ABORT_TX` 排空队列与硬件 FIFO。
-8. `pico429_fetch_telemetry`：从上位机 32,768 深度环形缓冲区分页读取最近接收帧（支持 Label 过滤）。
-9. `pico429_get_latest_labels`：从当前值表（CVT）$O(1)$ 无锁读取指定通道各 Label 最新值。
-10. `pico429_run_bit`：自动配置 TX/RX 环回并运行闭环发收校验，返回准确度与吞吐统计。
+所有 MCP 工具入参与返回通道字段统一采用 `"CH0"`–`"CH11"` 字符串：
+
+1. `pico429_get_status`：查询固件连通性及 12 通道三态状态（`active`/`paused`/`disabled`）、方向、速率、过滤标记与缓冲统计。
+2. `pico429_run_channels`：按范围（`"all"`/`"tx"`/`"rx"`）或通道列表（`["CH0", ...]`）激活 `Paused` 通道。
+3. `pico429_stop_channels`：立即停止指定通道、清空发送队列并回退至 `Paused`。
+4. `pico429_reset_channels`：将指定通道清空回 `Disabled` 并重置 `pass_mask` 为全放行。
+5. `pico429_configure_channels`：批量配置指定通道方向、速率及可选 `run: bool`（默认 `false` 保持 `Paused`）。
+6. `pico429_send_word`：编码并发送单帧 ARINC 429 航电字（目标需为 `Active TX`）。
+7. `pico429_stream_send`：按信用流控持续注入字流；超出超时时间自动转后台任务继续执行。
+8. `pico429_stream_status`：查询后台流式发送任务的当前状态与已发字数。
+9. `pico429_abort_stream`：中止通道发流任务并向固件下发 `ABORT_TX` 排空队列与硬件 FIFO。
+10. `pico429_fetch_telemetry`：从上位机 32,768 深度环形缓冲区分页读取最近接收帧（支持 Label 过滤）。
+11. `pico429_get_latest_labels`：从当前值表（CVT）$O(1)$ 无锁读取指定通道各 Label 最新值。
+12. `pico429_run_bit`：配置测试通道对、重置 RX 过滤掩码并仅激活测试对运行闭环自检。
 
 ---
 
 ## 四、 12 通道 TOML 配置文件规范
 
-上位机使用声明式 TOML 配置 12 通道，过滤策略（`filter_mode`）与 Label 集合（`labels`）严格分离：
+上位机使用全板声明式 TOML 配置 12 通道（未写出的通道默认补全为 `Disabled` + 全放行），过滤规则仅在 TOML 中定义并由上位机编译为 256-bit `pass_mask`：
 
 ```toml
-[profile]
-name = "Avionics_Flight_Bench"
-version = "1.0"
-boot_slot = 0          # 可选：apply 时同时持久化到指定 Flash 槽位 (0..3)
+description = "Avionics Flight Bench"
 
-[global]
-mode = "BIN"
-
-[channel.0]
+[channel.CH0]
 direction = "TX"
 speed = "high"
 
-[channel.1]
+# 可选：为 TX 通道配置固件自主周期发送（每通道最多 128 条；总占用 <= 95% 物理线速）
+[[channel.CH0.cyclic]]
+raw = "0xE048D013"
+period_ms = 20          # 50 Hz（高速最小 0.380 ms，低速最小 3.040 ms）
+
+[channel.CH1]
 direction = "RX"
 speed = "high"
 filter_mode = "whitelist"
 labels = ["310", "203", "001"]
 
-[channel.2]
+[channel.CH2]
 direction = "RX"
 speed = "low"
 filter_mode = "blacklist"
 labels = ["377"]
 
-[channel.3]
+[channel.CH3]
 direction = "RX"
 speed = "high"
 filter_mode = "none"
 labels = []
-
-[channel.4]
-direction = "DISABLED"
 ```
 
-* `direction`：`"TX"`、`"RX"`、`"DISABLED"`（未列出的通道默认为 `"DISABLED"`）。
+* 通道键名强制为 `[channel.CH0]`–`[channel.CH11]`（大小写不敏感，拒绝纯数字 `[channel.0]` 与重复键）。
+* `direction`：`"TX"`、`"RX"`、`"Disabled"`（未列出的通道默认为 `"Disabled"`）。
 * `speed`：`"high"`（100 kbps）、`"low"`（12.5 kbps）。
-* `filter_mode`：`"none"`（全放行，默认）、`"whitelist"`（白名单）、`"blacklist"`（黑名单）。
-* `labels`：八进制 Label 字符串数组（`000` ~ `377`，允许带 `"0o"` 前缀）。
+* `filter_mode`：`"none"`（全放行，默认）、`"whitelist"`（白名单）、`"blacklist"`（黑名单）；仅允许用于 `RX` 通道。
+* `labels`：八进制 Label 字符串数组（`000`–`377`，支持 `"0o"`/`"0O"` 前缀）。
+* `[[channel.CHx.cyclic]]`：仅允许用于 `TX` 通道（最多 `128` 条），包含 `raw`（32 位 hex 或十进制）与 `period_ms`（正浮点数，精确 722 PIO 周期下高速 `word_time = 361 us` / 低速 `2888 us`，单通道累计占用不得超过 `95%`，即高速 `<= 2631.58 Hz` / 低速 `<= 328.95 Hz`）。
+* **脱机发波供电说明**：`apply` 激活后直接关闭串口即可持续发波（USB VBUS 供电）；如需物理拔除 USB 线独立运行，请确保通过板载 `VSYS` 引脚提供外部 5V 供电。
 
 ---
 
-## 五、 固件状态机与安全联锁
+## 五、 单通道三态状态机与安全联锁
 
 ```text
-       上电复位 (Reset)
-             │
-      ┌──────┴─────────────────────────┐
-      │ 无自启动 Profile                │ Flash 存在有效 boot_slot
-      ▼                                ▼
-┌───────────────────────────┐    ┌───────────────────────────┐
-│     Config 模式 (0x00)     │    │  Operational 模式 (0x01)  │
-│  - 12 通道全部 Disabled   │    │  - 自动加载槽位配置       │
-│  - PIO 状态机停用         │    │  - PIO 激活总线收发       │
-│  - 引脚高阻弱下拉         │    └───────────────────────────┘
-│  - 安全接收配置与Flash写  │                  ▲
-└───────────────────────────┘                  │
-      │                                        │
-      └─────── profile load / mode run ────────┘
+                       set CHx <tx|rx> / apply --paused
+  Disabled  ──────────────────────────────────────────────────────▶  Paused
+     ▲                                                                 │  ▲
+     │                                                      run / apply│  │ stop (立即清普通队列，保留周期表)
+     │                                                                 ▼  │
+     └────────────────────────────── reset ──────────────────────────  Active
 ```
 
-固件通过 **三重硬件/软件联锁** 保障电气与逻辑安全：
-1. **指令层拦截**：`Config` 模式下拒绝 `TX_RAW_WORD` 并返回 `ERR_MODE_CONFLICT (0x03)`；`Operational` 模式下拒绝擦写 Flash 的 `PROFILE_OP` 子操作（防止 XIP 关中断影响 PIO 实时性）。
-2. **协程层冻结**：`ChannelDevice::run()` 在 `Config` 模式下挂起数据收发分支，仅响应控制命令。
-3. **引脚与 PIO 硬件锁**：停用 PIO 状态机并将引脚切换为 `Direction::In` 弱下拉，避免总线上出现杂散脉冲。
+固件通过以下硬件与协议联锁保障总线安全：
+1. **0 槽位静默上电**：上电固定全 12 路处于 `Disabled`（PIO 停用、引脚高阻弱下拉），不保留跨重启配置，防止误发。
+2. **`FreeTx` 与 `CyclicTx` 严格互斥**：配置了 `[[channel.CHx.cyclic]]` 的 TX 通道锁定为 `CyclicTx` 自主周期调度模式（`<= 1` 字硬件在途门控防止低频阻塞高频，周期升序错峰消除启动黑屏），拒绝 `send` / `STREAM_TX_DATA` / `ABORT_TX` 并返回 `ERR_CYCLIC_MODE (0x06)`；普通 `TX` 通道运行于 `FreeTx` 模式，仅允许在 `Active` 态接受上位机发包。
+3. **运行期热更新 (`update`)**：仅允许在 `CyclicTx` 通道原地替换 `raw_word`，不停止 PIO、不重排周期与相位，并在跨 Label 覆盖时发出告警。
 
 ---
 
@@ -226,43 +219,46 @@ direction = "DISABLED"
 | 偏移 (Bytes) | 长度 | 字段 | 类型 | 说明 |
 | :---: | :---: | :--- | :--- | :--- |
 | **0..1** | 2 | `magic` | `[u8; 2]` | 固定魔数 `[0x41, 0x29]`（ASCII `"A)"`） |
-| **2** | 1 | `type_and_ch` | `u8` | 高 4 位为 `frame_type`，低 4 位为 `channel` (0..11)<br>• `0x01`: `ARINC_DATA`（下行遥测数据）<br>• `0x02`: `CMD_ACK`（命令应答）<br>• `0x03`: `ASYNC_EVENT`（异步事件告警）<br>• `0x04`: `CMD_REQ`（上位机控制请求）<br>• `0x05`: `STREAM_TX_DATA`（高吞吐免 ACK 发送流）<br>• `0x06`: `STREAM_CREDIT`（固件信用额度回传） |
+| **2** | 1 | `type_and_ch` | `u8` | 高 4 位为 `frame_type`，低 4 位为 `channel` (`0..=11`，`0x0F` 表示全部通道)<br>• `0x01`: `ARINC_DATA`（下行遥测数据）<br>• `0x02`: `CMD_ACK`（命令应答）<br>• `0x03`: `ASYNC_EVENT`（异步事件告警）<br>• `0x04`: `CMD_REQ`（上位机控制请求）<br>• `0x05`: `STREAM_TX_DATA`（高吞吐免 ACK 发送流）<br>• `0x06`: `STREAM_CREDIT`（固件信用额度回传） |
 | **3** | 1 | `flags` | `u8` | • `CMD_REQ`：操作码 (`Opcode`)<br>• `CMD_ACK` / `ASYNC_EVENT`：状态码 (`AckStatus`)<br>• `ARINC_DATA`：`bit0`=奇偶错、`bit1`=100k 高速（`bit2` 间隙错 / `bit3` 发送回显 / `bit4` 总线故障为协议定义位） |
 | **4..5** | 2 | `seq_num` | `u16` (LE) | 请求序号（ACK 原样回传）或遥测单调递增序号 |
 | **6..9** | 4 | `payload_0` | `u32` (LE) | `ARINC_DATA` 为微秒级硬件时间戳；控制帧为参数 0 |
 | **10..13** | 4 | `payload_1` | `u32` (LE) | `ARINC_DATA` 为 32 位原始 ARINC 字；控制帧为参数 1 |
-| **14..15** | 2 | `crc16` | `u16` (LE) | 覆盖字节 `2..13` 的 CRC16-CCITT（多项式 `0x1021`，初值 `0xFFFF`） |
+| **14..15** | 2 | `crc16` | `u16` (LE) | 覆盖字节 `2..=13` 的 CRC16-CCITT（多项式 `0x1021`，初值 `0xFFFF`） |
 
 ### 2. 操作码 (`Opcode`) 与状态码 (`AckStatus`)
 
 #### 控制操作码 (`CMD_REQ.flags`)
 * `0x01` `PING`：心跳回显（原样返回 `payload_0`）。
-* `0x02` `SET_CHANNEL_CFG`：配置单通道启停、方向与速率（`payload_0` 低 4 位 nibble）。
-* `0x03` `SET_FILTER`：单条过滤操作（`payload_0` 低字节 `0`=清空、`1`=白名单、`2`=黑名单；次低字节为八进制 Label）。
-* `0x04` `TX_RAW_WORD`：单字发送（`payload_0` 为 32 位原始 ARINC 字）。
-* `0x05` `SET_OPERATING_MODE`：切换模式（`payload_0`: `0`=Config, 非 `0`=Operational）。
+* `0x02` `SET_CHANNEL_CFG`：配置单通道方向、速率及可选激活（`payload_0` 低 4 位 nibble，`payload_1` bit 0 为 `auto_run`）。
+* `0x03` `RESET_PASS_MASK`：单帧重置单通道（`channel = 0..=11`）或全 12 路（`channel = 0x0F`）的 `pass_mask` 为全放行。
+* `0x04` `TX_RAW_WORD`：单字发送（`payload_0` 为 32 位原始 ARINC 字；目标需 `Active TX`）。
+* `0x05` `CTRL_CHANNELS`：按 12-bit `channel_mask` (`payload_0[0..=11]`) 控制通道启停重置（`payload_1`: `0=Stop`, `1=Run`, `2=Reset`）。
 * `0x06` `SYNC_CREDITS`：同步通道流控信用基线（ACK 返回 `ceiling` / `free_slots` 与 `total_handled`）。
-* `0x07` `CFGBATCH`：12 通道原子批量配置（`payload_0` 含 CH0..7，`payload_1` 含 CH8..11）。
-* `0x08` `QUERY_STATUS`：查询运行模式（ACK `channel` 字段）与 12 通道配置掩码。
-* `0x09` `PROFILE_OP`：片上 Flash Profile 操作（`channel` 为槽位 `0..3`，`payload_0` 低字节为子操作：`0x00` `LIST`、`0x01` `SAVE`、`0x02` `LOAD`、`0x03` `BOOT`、`0x04` `CLEAR_BOOT`、`0x05` `CLEAR`、`0x06` `CLEAR_ALL`、`0x07` `GET_CHANNELS`、`0x08` `SET_NAME_CHUNK`、`0x09` `GET_NAME_CHUNK`）。
+* `0x07` `CFGBATCH`：12 通道批量配置（`payload_0` 含 CH0..=7，`payload_1` 低 16 位含 CH8..=11，每路 `bit 3` 为 `auto_run`）。
+* `0x08` `QUERY_STATUS`：查询 12 通道配置/三态掩码（`payload_0` 与 `payload_1[0..=15]`）及每通道标志掩码（`payload_1[16..=27]`：RX 为 `is_masked`，TX 为 `is_cyclic`）。
 * `0x0A` `REBOOT_TO_BOOTSEL`：应答后延时 100ms 重启进入 RP2350 USB BOOTSEL 模式。
-* `0x0B` `ABORT_TX`：原子排空指定通道发送队列与 PIO FIFO，ACK 返回丢弃数 (`payload_0`) 与最新 `total_handled` (`payload_1`)。
+* `0x0B` `ABORT_TX`：原子排空指定 `FreeTx` 通道发送队列与 PIO FIFO，ACK 返回丢弃数 (`payload_0`) 与最新 `total_handled` (`payload_1`)；命中 `CyclicTx` 返回 `ERR_CYCLIC_MODE`。
+* `0x0D` `ADD_CYCLIC_TX`：向 `Tx + Paused` 通道追加周期字（`payload_0 = period_us`, `payload_1 = raw_word`），校验 95% 整数 `ppm` 带宽并返回 `(slot_idx, cyclic_len)`。
+* `0x0E` `UPDATE_CYCLIC_TX`：在 `Tx + CyclicTx`（`Active`/`Paused`）下原地替换 `payload_0 = slot_idx` 为 `payload_1 = new_raw_word`，ACK `payload_1` 返回 `old_raw_word`。
+* `0x0F` `QUERY_CYCLIC_STATUS`：无锁查询单通道 (`CH0..=CH11`) 周期槽位数量与单字耗时 (`cyclic_len`, `word_time_us`)。
+* `0x10..=0x13` `SET_PASS_MASK_0..=3`：4 帧分块上传指定通道 256-bit `pass_mask`（每帧携带 2 个 `u32` 字，集齐 4 帧后批量写入固件 `PASS_MASKS[ch]`）。
 
 #### 应答状态码 (`CMD_ACK.flags`)
 * `0x00` `OK`
 * `0x01` `ERR_UNKNOWN_CMD`
 * `0x02` `ERR_INVALID_PARAM`
 * `0x03` `ERR_MODE_CONFLICT`
-* `0x04` `ERR_FLASH`
 * `0x05` `ERR_BUFFER_FULL`
+* `0x06` `ERR_CYCLIC_MODE`
 
 ### 3. 12 通道 4-bit Nibble 编码
 
-`CFGBATCH`、`QUERY_STATUS` 与 `GET_CHANNELS` 将每通道编码为 4-bit nibble：
+`CFGBATCH` 与 `QUERY_STATUS` 将每通道编码为 4-bit nibble：
 ```text
-Bit 0: Enable    (1=启用, 0=禁用)
+Bit 0: Enable    (1=启用, 0=Disabled)
 Bit 1: IsRx      (1=RX, 0=TX)
 Bit 2: HighSpeed (1=100 kbps, 0=12.5 kbps)
-Bit 3: 保留 (0)
+Bit 3: IsActive  (1=Active, 0=Paused; Enable==0 时强置 0)
 ```
-`payload_0` 存放 CH0..CH7（低位起始，每通道 4 bit）；`payload_1` 低 16 位存放 CH8..CH11。
+`payload_0` 存放 `CH0..=CH7`（低位起始，每通道 4 bit）；`payload_1[0..=15]` 存放 `CH8..=CH11`。

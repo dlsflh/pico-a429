@@ -1,3 +1,3 @@
-pub mod server;
+pub(crate) mod server;
 
-pub use server::{Pico429McpServer, run_mcp_server};
+pub(crate) use server::run_mcp_server;

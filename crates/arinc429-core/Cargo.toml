@@ -12,3 +12,6 @@ defmt = { version = "1.2", optional = true }
 [features]
 default = []
 defmt = ["dep:defmt"]
+
+[lints]
+workspace = true

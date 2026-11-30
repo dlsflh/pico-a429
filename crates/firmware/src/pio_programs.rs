@@ -17,7 +17,7 @@ use embassy_rp::pio::program::{
 /// - 逻辑 0: 前半周 10 周期输出 0b10 (TX_A 低, TX_B 高), 后半周 10 周期输出 0b00 (Null)
 /// - 利用 `jmp !osre`（配合 `shift_out.threshold = 32`）省去循环计数器 `set x, 31`
 /// - 字间隙: 发送完毕后自动延时 80+ 周期 (>= 4.0 bit 标准 ARINC 429 Inter-word Gap)
-pub fn arinc429_tx_program() -> Program<32> {
+pub(crate) fn arinc429_tx_program() -> Program<32> {
     let mut a = Assembler::<32>::new();
     let mut wrap_target = a.label();
     let mut bit_loop = a.label();
@@ -54,7 +54,7 @@ pub fn arinc429_tx_program() -> Program<32> {
 /// 1. 20 周期/bit 架构 (100k -> 2 MHz, 12.5k -> 250 kHz): 脉冲窗口 10 周期，二次采样落在第 3..6 周期中段；
 /// 2. 字间 Gap 与字内断帧超时合一: 3.4-bit 低电平窗口 (`gap_or_next_bit`, 4 cyc/iter * 17 = 68 cyc)；
 /// 3. `0b11` 双线同高故障硬件拦截: `verify_pulse` 校验 `y != 0b11`，命中 `0b11` 立即跳至 `clear_and_wait_null` 清空 ISR 并挂起至线缆归零，绝不移入垃圾位。
-pub fn arinc429_rx_program() -> Program<32> {
+pub(crate) fn arinc429_rx_program() -> Program<32> {
     let mut a = Assembler::<32>::new();
     let mut reset_gap = a.label();
     let mut gap_or_next_bit = a.label();

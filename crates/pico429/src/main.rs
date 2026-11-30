@@ -1,11 +1,26 @@
-use anyhow::{Context, Result, anyhow};
-use clap::{Args, Parser, Subcommand};
 #[cfg(feature = "mcp")]
-use pico429::mcp::run_mcp_server;
-use pico429::telemetry::{CurrentValueTable, TelemetryRingBuffers};
-use pico429::transport::DeviceManager;
+mod mcp;
+mod profile;
+#[cfg(test)]
+mod streaming_tests;
+#[cfg(any(feature = "mcp", test))]
+mod telemetry;
+mod transport;
+
+#[cfg(feature = "mcp")]
+use crate::mcp::run_mcp_server;
+use crate::profile::{
+    ChannelDirectionCfg, ParsedProfile, parse_channel_id, parse_octal_label, parse_raw_u32,
+    parse_speed_keyword,
+};
+use crate::transport::DeviceManager;
+use crate::transport::device::{ChannelState, ChannelStatusInfo};
+use anyhow::{Context, Result, anyhow};
+use arinc429_core::baud::ArincSpeed;
+use arinc429_core::protocol::CHANNEL_COUNT;
+use arinc429_core::word::{ArincWord, encode_word};
+use clap::{Args, Parser, Subcommand};
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::time::Duration;
 
 #[derive(Parser, Debug)]
@@ -24,17 +39,22 @@ struct Cli {
 
 #[derive(Subcommand, Debug)]
 enum Commands {
-    /// Query device hardware status and 12-channel physical configuration
-    Status,
-    /// Configure operating parameters, channels, and filters
-    Config {
-        #[command(subcommand)]
-        cmd: ConfigCommands,
-    },
-    /// Transmit a single ARINC 429 word
+    /// Query device hardware status and per-channel states (defaults to all 12 channels)
+    Status(TargetArgs),
+    /// Activate configured channels onto the physical ARINC 429 bus
+    Run(TargetArgs),
+    /// Halt channels, purge pending TX queues, and return to Paused while preserving config
+    Stop(TargetArgs),
+    /// Clear channels back to Disabled state and reset pass_mask to accept all
+    Reset(TargetArgs),
+    /// Configure one or more channels (defaults to Paused unless --run is passed)
+    Set(SetArgs),
+    /// Apply a declarative TOML configuration (activates non-Disabled channels unless --paused is passed)
+    Apply(ApplyArgs),
+    /// Transmit one or more ARINC 429 words on an Active FreeTx channel
     Send(SendArgs),
-    /// High-throughput streaming injection
-    Stream(StreamArgs),
+    /// Hot-update a cyclic slot's 32-bit ARINC 429 word without interrupting transmission
+    Update(UpdateArgs),
     /// Real-time live ARINC 429 bus telemetry listener
     Listen(ListenArgs),
     /// Execute hardware loopback Built-In Test (BIT) with 8 standard avionics vectors
@@ -56,139 +76,90 @@ enum McpCommands {
     Serve,
 }
 
-#[derive(Subcommand, Debug)]
-enum ConfigCommands {
-    /// Switch firmware operating mode
-    Mode {
-        /// Target mode: "run" or "config"
-        mode: String,
-    },
-    /// Configure a single channel's direction, speed, and enable state
-    Channel(ChannelConfigArgs),
-    /// Configure hardware bitmap label filter for a channel
-    Filter(FilterConfigArgs),
-    /// Manage Flash profiles and apply TOML configurations
-    Profile {
-        #[command(subcommand)]
-        cmd: ProfileCommands,
-    },
-}
-
-#[derive(Subcommand, Debug)]
-enum ProfileCommands {
-    /// Load a TOML profile file and apply it to hardware (optionally persist to a Flash slot)
-    Apply {
-        /// Path to TOML profile file (e.g. profiles/loopback_ch0_ch1.toml)
-        path: PathBuf,
-        /// Optional Flash slot to persist into (0..3)
-        #[arg(short, long)]
-        slot: Option<u8>,
-    },
-    /// List all 4 Flash profile slots and their status
-    List,
-    /// Save current hardware channel & filter configuration into Flash slot
-    Save {
-        /// Target slot (0..3)
-        slot: u8,
-        /// Optional profile name (up to 32 chars)
-        #[arg(short, long)]
-        name: Option<String>,
-    },
-    /// Load profile from Flash slot into active runtime and switch to Operational mode
-    Load {
-        /// Target slot (0..3)
-        slot: u8,
-    },
-    /// Set a Flash slot as the default boot profile
-    Boot {
-        /// Target slot (0..3)
-        slot: u8,
-    },
-    /// Clear default boot slot (device will boot into disabled state)
-    ClearBoot,
-    /// Clear/erase a profile slot in Flash
-    Clear {
-        /// Target slot (0..3)
-        slot: u8,
-    },
+#[derive(Args, Debug)]
+struct TargetArgs {
+    /// Optional target selector: omit for all, 'tx'/'rx' for role filter, or CH0..=CH11 list
+    #[arg(value_name = "TARGET")]
+    targets: Vec<String>,
 }
 
 #[derive(Args, Debug)]
-struct ChannelConfigArgs {
-    /// Channel index (0..11)
-    channel: u8,
-    /// Channel direction: "tx", "rx", or "disabled"
-    #[arg(short, long)]
-    dir: Option<String>,
-    /// Speed: "high" (100 kbps) or "low" (12.5 kbps)
-    #[arg(short, long, default_value = "high")]
-    speed: String,
-    /// Explicitly disable channel
-    #[arg(long)]
-    disable: bool,
-    /// Automatically switch firmware to Operational mode after configuration
+struct SetArgs {
+    /// Positional syntax: <CHx...> <tx|rx|disabled> [high|low]
+    #[arg(required = true, value_name = "ARGS")]
+    args: Vec<String>,
+    /// Activate configured channels immediately into Active state
     #[arg(long)]
     run: bool,
 }
 
 #[derive(Args, Debug)]
-struct FilterConfigArgs {
-    /// Target channel index (0..11)
-    channel: u8,
-    /// Allow (whitelist) octal label (0..377)
-    #[arg(long)]
-    allow: Option<String>,
-    /// Block (blacklist) octal label (0..377)
-    #[arg(long)]
-    block: Option<String>,
-    /// Clear all filter rules (reset to accept all)
-    #[arg(long)]
-    clear: bool,
+struct ApplyArgs {
+    /// Path to TOML profile file (e.g. profiles/cyclic_bench.toml)
+    path: PathBuf,
+    /// Apply configuration in Paused state without activating channels onto the bus
+    #[arg(long, alias = "no-run")]
+    paused: bool,
+}
+
+#[derive(Args, Debug)]
+struct PayloadArgs {
+    /// Raw 32-bit ARINC 429 word (hex e.g. 0xE048D013 or decimal)
+    #[arg(
+        long,
+        required_unless_present = "label",
+        conflicts_with_all = ["label", "data", "sdi", "ssm", "parity"]
+    )]
+    raw: Option<String>,
+    /// ARINC 429 label in octal (0o000..=0o377 or 0..377)
+    #[arg(short, long, required_unless_present = "raw", requires = "data")]
+    label: Option<String>,
+    /// 19-bit data payload (hex e.g. 0x1234 or decimal)
+    #[arg(short, long, requires = "label")]
+    data: Option<String>,
+    /// 2-bit SDI (0..3, defaults to 0 in semantic mode)
+    #[arg(long, requires = "label")]
+    sdi: Option<u8>,
+    /// 2-bit SSM (0..3, defaults to 0 in semantic mode)
+    #[arg(long, requires = "label")]
+    ssm: Option<u8>,
+    /// Parity mode: "odd", "even", or "none" (defaults to "odd" in semantic mode)
+    #[arg(long, requires = "label")]
+    parity: Option<String>,
 }
 
 #[derive(Args, Debug)]
 struct SendArgs {
-    /// Target channel index (0..11)
+    /// Target channel ID (CH0..=CH11)
     #[arg(short, long)]
-    channel: u8,
-    /// ARINC 429 label in octal (0..377)
-    #[arg(short, long)]
-    label: String,
-    /// 19-bit data payload (hex e.g. 0x1234 or decimal)
-    #[arg(short, long)]
-    data: String,
-    /// 2-bit SDI (0..3)
-    #[arg(long, default_value_t = 0)]
-    sdi: u8,
-    /// 2-bit SSM (0..3)
-    #[arg(long, default_value_t = 0)]
-    ssm: u8,
-    /// Parity mode: "odd", "even", or "none" (avoid -p collision with global --port)
-    #[arg(long, default_value = "odd")]
-    parity: String,
+    channel: String,
+    #[command(flatten)]
+    payload: PayloadArgs,
+    /// Total count of words to transmit (>= 1)
+    #[arg(short = 'n', long, default_value_t = 1)]
+    count: usize,
+    /// Optional pacing rate in Hz (only applies when count > 1; defaults to channel hardware line rate)
+    #[arg(long)]
+    rate: Option<u32>,
 }
 
 #[derive(Args, Debug)]
-struct StreamArgs {
-    /// Transmit channel index (0..11)
+struct UpdateArgs {
+    /// Target channel ID (CH0..=CH11, must be in CyclicTx mode)
     #[arg(short, long)]
-    channel: u8,
-    /// Total count of words to stream
-    #[arg(short = 'n', long, default_value_t = 10_000)]
-    count: usize,
-    /// Bus speed: "high" (100 kbps, 2778 Hz) or "low" (12.5 kbps, 347 Hz)
-    #[arg(short, long, default_value = "high")]
-    speed: String,
-    /// 32-bit raw ARINC 429 word (hex e.g. 0xE048D013 or decimal, sent as-is without re-encoding)
-    #[arg(short, long, default_value = "0xE048D013")]
-    data: String,
+    channel: String,
+    /// 0-based cyclic slot index (0..=127, matching TOML declaration order)
+    #[arg(long, value_parser = clap::value_parser!(u8).range(..128))]
+    slot: u8,
+    #[command(flatten)]
+    payload: PayloadArgs,
 }
 
 #[derive(Args, Debug)]
 struct ListenArgs {
-    /// Optional channel filter (0..11). Listens to all channels if omitted.
+    /// Optional channel filter (CH0..=CH11). Listens to all channels if omitted.
     #[arg(short, long)]
-    channel: Option<u8>,
+    channel: Option<String>,
     /// Optional maximum frame count to capture before stopping
     #[arg(short = 'n', long)]
     count: Option<usize>,
@@ -199,21 +170,258 @@ struct ListenArgs {
 
 #[derive(Args, Debug)]
 struct BitArgs {
-    /// Transmit channel index (0..11)
-    #[arg(long, default_value_t = 0)]
-    tx: u8,
-    /// Receive loopback channel index (0..11)
-    #[arg(long, default_value_t = 1)]
-    rx: u8,
+    /// Transmit channel ID (CH0..=CH11)
+    #[arg(long, default_value = "CH0")]
+    tx: String,
+    /// Receive loopback channel ID (CH0..=CH11)
+    #[arg(long, default_value = "CH1")]
+    rx: String,
     /// Bus speed: "high" (100k) or "low" (12.5k)
     #[arg(short, long, default_value = "high")]
     speed: String,
     /// Total test word count (first 8 are standard avionics benchmark vectors)
     #[arg(short, long, default_value_t = 8)]
     count: u32,
-    /// Automatically configure TX/RX channels and activate Operational mode
+    /// Automatically configure TX/RX channels, reset RX pass_mask, and activate test pair
     #[arg(long, default_value_t = true)]
     auto_config: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RoleFilter {
+    Tx,
+    Rx,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TargetSelector {
+    All,
+    Role(RoleFilter),
+    Explicit(u16),
+}
+
+fn resolve_target_selector(targets: &[String]) -> Result<TargetSelector> {
+    if targets.is_empty() {
+        return Ok(TargetSelector::All);
+    }
+
+    let mut role: Option<RoleFilter> = None;
+    let mut mask = 0u16;
+
+    for raw in targets {
+        match raw.to_ascii_lowercase().as_str() {
+            "tx" | "rx" => {
+                let parsed_role = if raw.eq_ignore_ascii_case("tx") {
+                    RoleFilter::Tx
+                } else {
+                    RoleFilter::Rx
+                };
+                if mask != 0 {
+                    return Err(anyhow!(
+                        "不允许在同一命令中混用角色关键词与通道号 '{}'",
+                        raw
+                    ));
+                }
+                if role.is_some() {
+                    return Err(anyhow!(
+                        "不允许同时指定多个角色关键词（如 'tx rx'），请单独指定或改用 CHx 列表"
+                    ));
+                }
+                role = Some(parsed_role);
+            }
+            _ => {
+                if role.is_some() {
+                    return Err(anyhow!(
+                        "不允许在同一命令中混用角色关键词与通道号 '{}'",
+                        raw
+                    ));
+                }
+                let ch = parse_channel_id(raw)?;
+                mask |= 1u16 << ch;
+            }
+        }
+    }
+
+    if let Some(r) = role {
+        Ok(TargetSelector::Role(r))
+    } else {
+        Ok(TargetSelector::Explicit(mask))
+    }
+}
+
+fn parse_set_tokens(tokens: &[String], run: bool) -> Result<(Vec<u8>, ChannelDirectionCfg, bool)> {
+    if tokens.len() < 2 {
+        return Err(anyhow!(
+            "参数不足：用法 `pico429 set <CHx...> <tx|rx|disabled> [high|low] [--run]`"
+        ));
+    }
+
+    let mut end = tokens.len();
+    let mut high_speed = true;
+    let mut speed_explicit = false;
+    if let Ok(hs) = parse_speed_keyword(&tokens[end - 1]) {
+        high_speed = hs;
+        speed_explicit = true;
+        end -= 1;
+    }
+
+    if end < 2 {
+        return Err(anyhow!(
+            "缺少通道或方向参数：用法 `pico429 set <CHx...> <tx|rx|disabled> [high|low] [--run]`"
+        ));
+    }
+
+    let dir = match tokens[end - 1].to_ascii_lowercase().as_str() {
+        "tx" => ChannelDirectionCfg::Tx,
+        "rx" => ChannelDirectionCfg::Rx,
+        "disabled" => ChannelDirectionCfg::Disabled,
+        other => {
+            return Err(anyhow!(
+                "非法方向 '{}'（仅支持 'tx'、'rx' 或 'disabled'）",
+                other
+            ));
+        }
+    };
+    end -= 1;
+
+    if dir == ChannelDirectionCfg::Disabled && (run || speed_explicit) {
+        return Err(anyhow!(
+            "设为 'disabled' 时不允许同时指定速率参数或 '--run'"
+        ));
+    }
+
+    let mut seen = [false; CHANNEL_COUNT];
+    let mut channels = Vec::new();
+    for tok in &tokens[..end] {
+        let ch = parse_channel_id(tok)?;
+        if !seen[ch as usize] {
+            seen[ch as usize] = true;
+            channels.push(ch);
+        }
+    }
+    if channels.is_empty() {
+        return Err(anyhow!("至少需要指定一个通道 (CH0..=CH11)"));
+    }
+
+    Ok((channels, dir, high_speed))
+}
+
+fn select_mask_from_status(
+    channels: &[ChannelStatusInfo; CHANNEL_COUNT],
+    selector: TargetSelector,
+    exclude_disabled: bool,
+) -> Result<u16> {
+    let mut mask = 0u16;
+    match selector {
+        TargetSelector::All => {
+            for (ch, info) in channels.iter().enumerate() {
+                if !exclude_disabled || info.state != ChannelState::Disabled {
+                    mask |= 1u16 << ch;
+                }
+            }
+        }
+        TargetSelector::Role(role) => {
+            let expected = match role {
+                RoleFilter::Tx => ChannelDirectionCfg::Tx,
+                RoleFilter::Rx => ChannelDirectionCfg::Rx,
+            };
+            for (ch, info) in channels.iter().enumerate() {
+                if info.direction == expected
+                    && (!exclude_disabled || info.state != ChannelState::Disabled)
+                {
+                    mask |= 1u16 << ch;
+                }
+            }
+        }
+        TargetSelector::Explicit(explicit_mask) => {
+            if exclude_disabled {
+                for (ch, info) in channels.iter().enumerate() {
+                    if (explicit_mask & (1u16 << ch)) != 0 && info.state == ChannelState::Disabled {
+                        return Err(anyhow!(
+                            "通道 CH{} 处于 Disabled 状态，无法激活；请先执行 `pico429 set CH{} <tx|rx>`",
+                            ch,
+                            ch
+                        ));
+                    }
+                }
+            }
+            mask = explicit_mask;
+        }
+    }
+    Ok(mask)
+}
+
+fn resolve_payload_word(payload: &PayloadArgs) -> Result<u32> {
+    if let Some(ref raw) = payload.raw {
+        return parse_raw_u32(raw);
+    }
+    let label_str = payload
+        .label
+        .as_deref()
+        .ok_or_else(|| anyhow!("必须提供 --raw 或 --label + --data"))?;
+    let data_str = payload
+        .data
+        .as_deref()
+        .ok_or_else(|| anyhow!("必须提供 --data"))?;
+    let label_octal = parse_octal_label(label_str)?;
+    let data_val = parse_raw_u32(data_str)?;
+    let sdi = payload.sdi.unwrap_or(0);
+    let ssm = payload.ssm.unwrap_or(0);
+    let parity = payload.parity.as_deref().unwrap_or("odd");
+
+    encode_word(label_octal, data_val, sdi, ssm, parity).context("Failed to encode ARINC word")
+}
+
+fn print_channel_table(
+    channels: &[ChannelStatusInfo; CHANNEL_COUNT],
+    mask: u16,
+    cyclic_slots: &[Option<u8>; CHANNEL_COUNT],
+) {
+    println!("  CH   | State    | Direction | Speed     | Mode / Filter");
+    println!("  -----+----------+-----------+-----------+-------------------");
+    for (ch, info) in channels.iter().enumerate() {
+        if (mask & (1u16 << ch)) == 0 {
+            continue;
+        }
+        let state_str = match info.state {
+            ChannelState::Disabled => "Disabled",
+            ChannelState::Paused => "Paused  ",
+            ChannelState::Active => "Active  ",
+        };
+        let dir_str = match info.direction {
+            ChannelDirectionCfg::Disabled => "--       ",
+            ChannelDirectionCfg::Tx => "TX       ",
+            ChannelDirectionCfg::Rx => "RX       ",
+        };
+        let speed_str = if info.state == ChannelState::Disabled {
+            "--       "
+        } else if info.high_speed {
+            "100 kbps "
+        } else {
+            "12.5 kbps"
+        };
+        let mode_str = match info.direction {
+            ChannelDirectionCfg::Rx => {
+                if info.is_masked {
+                    "MASKED".to_string()
+                } else {
+                    "ALL".to_string()
+                }
+            }
+            ChannelDirectionCfg::Tx => {
+                if info.is_cyclic {
+                    format!("Cyclic ({} slots)", cyclic_slots[ch].unwrap_or(0))
+                } else {
+                    "Free".to_string()
+                }
+            }
+            ChannelDirectionCfg::Disabled => "--".to_string(),
+        };
+        println!(
+            "  CH{:<2} | {} | {} | {} | {}",
+            ch, state_str, dir_str, speed_str, mode_str
+        );
+    }
 }
 
 const BIT_VECTORS: &[(u8, u8, u32, u8, u32, &str)] = &[
@@ -250,36 +458,53 @@ const BIT_VECTORS: &[(u8, u8, u32, u8, u32, &str)] = &[
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    // Direct logging to stderr so stdout remains clean for MCP JSON-RPC
     tracing_subscriber::fmt()
         .with_writer(std::io::stderr)
         .init();
 
     let cli = Cli::parse();
 
-    let ring_buffers = Arc::new(TelemetryRingBuffers::default());
-    let cvt = Arc::new(CurrentValueTable::default());
-
     match cli.command {
         #[cfg(feature = "mcp")]
         Commands::Mcp { cmd } => match cmd {
             McpCommands::Serve => {
-                let dev = DeviceManager::connect(cli.port.as_deref(), ring_buffers, cvt).await?;
+                let dev = DeviceManager::connect(cli.port.as_deref()).await?;
                 run_mcp_server(dev).await
             }
         },
         Commands::Bootsel => {
-            let dev = DeviceManager::connect(cli.port.as_deref(), ring_buffers, cvt).await?;
+            let dev = DeviceManager::connect(cli.port.as_deref()).await?;
             dev.reboot_to_bootsel()
                 .await
                 .context("Failed to send REBOOT_TO_BOOTSEL command")?;
             println!("Device is rebooting into USB BOOTSEL mode...");
             Ok(())
         }
-        Commands::Status => {
-            let dev = DeviceManager::connect(cli.port.as_deref(), ring_buffers, cvt).await?;
+        Commands::Status(args) => {
+            let selector = resolve_target_selector(&args.targets)?;
+            let dev = DeviceManager::connect(cli.port.as_deref()).await?;
             let ping = dev.ping().await.context("Device ping failed")?;
-            let (mode, channels) = dev.query_status().await.context("Query status failed")?;
+            let status = dev.query_status().await.context("Query status failed")?;
+            let mask = select_mask_from_status(&status.channels, selector, false)?;
+
+            let mut active_cnt = 0usize;
+            let mut paused_cnt = 0usize;
+            let mut disabled_cnt = 0usize;
+            for ch in &status.channels {
+                match ch.state {
+                    ChannelState::Active => active_cnt += 1,
+                    ChannelState::Paused => paused_cnt += 1,
+                    ChannelState::Disabled => disabled_cnt += 1,
+                }
+            }
+
+            let mut cyclic_slots = [None; CHANNEL_COUNT];
+            for (ch, info) in status.channels.iter().enumerate() {
+                if (mask & (1u16 << ch)) != 0 && info.is_cyclic {
+                    let (slots, _) = dev.query_cyclic_channel(ch as u8).await?;
+                    cyclic_slots[ch] = Some(slots);
+                }
+            }
 
             println!(
                 "================================================================================"
@@ -291,324 +516,238 @@ async fn main() -> Result<()> {
             println!(
                 "================================================================================"
             );
-            println!("  Hardware Link  : CONNECTED (Echo: 0x{:08X})", ping);
-            if mode == 0 {
-                println!("  Operating Mode : [CONFIG 模式 (0x00) - 总线收发锁定，引脚高阻静默]");
-            } else {
-                println!("  Operating Mode : [OPERATIONAL 模式 (0x01) - 物理总线实时收发激活]");
-            }
+            println!("  Hardware Link : CONNECTED (Echo: 0x{:08X})", ping);
+            println!(
+                "  Channel State : Active: {} | Paused: {} | Disabled: {}",
+                active_cnt, paused_cnt, disabled_cnt
+            );
             println!();
-            println!("  --- 12-Channel Physical Bus Configuration ---");
-            println!("  CH  | State    | Direction | Speed    | Received | Dropped | Parity Err");
-            println!("  ----+----------+-----------+----------+----------+---------+-----------");
-            for (ch, &(enable, is_rx, high_speed)) in channels.iter().enumerate() {
-                let state_str = if enable { "Enabled " } else { "Disabled" };
-                let dir_str = if !enable {
-                    "--"
-                } else if is_rx {
-                    "RX"
-                } else {
-                    "TX"
-                };
-                let speed_str = if high_speed { "100 kbps " } else { "12.5 kbps" };
-                let stats = dev.ring_buffers().stats(ch as u8);
-                println!(
-                    "   {:02} | {:8} | {:9} | {} | {:>8} | {:>7} | {:>10}",
-                    ch,
-                    state_str,
-                    dir_str,
-                    speed_str,
-                    stats.total_received,
-                    stats.dropped_overwrites,
-                    stats.parity_errors
-                );
+            if mask == 0 {
+                println!("  未匹配到符合条件的已配置通道。");
+            } else {
+                print_channel_table(&status.channels, mask, &cyclic_slots);
             }
             println!(
                 "================================================================================"
             );
             Ok(())
         }
-        Commands::Config { cmd } => {
-            let dev = DeviceManager::connect(cli.port.as_deref(), ring_buffers, cvt).await?;
-            match cmd {
-                ConfigCommands::Mode { mode } => match mode.to_ascii_lowercase().as_str() {
-                    "run" | "operational" | "1" => {
-                        dev.set_operating_mode(1).await?;
-                        println!("Pico-429 运行模式已切换为: OPERATIONAL (0x01) [物理总线已激活]");
-                    }
-                    "config" | "cfg" | "0" => {
-                        dev.set_operating_mode(0).await?;
-                        println!(
-                            "Pico-429 运行模式已切换为: CONFIG (0x00) [总线收发已锁定，引脚高阻静默]"
-                        );
-                    }
-                    other => {
-                        return Err(anyhow!(
-                            "Invalid mode '{}' (expected 'run' or 'config')",
-                            other
-                        ));
-                    }
-                },
-                ConfigCommands::Channel(args) => {
-                    if args.channel >= 12 {
-                        return Err(anyhow!("Channel {} out of range (0..11)", args.channel));
-                    }
-                    let high_speed = match args.speed.to_ascii_lowercase().as_str() {
-                        "high" | "100k" | "100" => true,
-                        "low" | "12.5k" | "12k5" | "12" => false,
-                        other => {
-                            return Err(anyhow!(
-                                "Invalid speed '{}' (expected 'high' or 'low')",
-                                other
-                            ));
-                        }
-                    };
-                    let (enable, is_rx) = if args.disable {
-                        (false, false)
-                    } else if let Some(ref d) = args.dir {
-                        match d.to_ascii_lowercase().as_str() {
-                            "rx" => (true, true),
-                            "tx" => (true, false),
-                            "disabled" => (false, false),
-                            other => {
-                                return Err(anyhow!(
-                                    "Invalid dir '{}' (expected 'tx', 'rx', or 'disabled')",
-                                    other
-                                ));
-                            }
-                        }
+        Commands::Run(args) => {
+            let selector = resolve_target_selector(&args.targets)?;
+            let dev = DeviceManager::connect(cli.port.as_deref()).await?;
+            let status = dev.query_status().await?;
+            let mask = select_mask_from_status(&status.channels, selector, true)?;
+            if mask == 0 {
+                println!(
+                    "没有可激活的已配置通道（请先执行 `pico429 set` 或 `pico429 apply <file.toml>`）。"
+                );
+                return Ok(());
+            }
+            dev.run_channels(mask).await?;
+            println!("已激活通道掩码 0x{:03X} 进入 Active 状态。", mask);
+            Ok(())
+        }
+        Commands::Stop(args) => {
+            let selector = resolve_target_selector(&args.targets)?;
+            let dev = DeviceManager::connect(cli.port.as_deref()).await?;
+            let mask = match selector {
+                TargetSelector::Explicit(m) => m,
+                _ => {
+                    let status = dev.query_status().await?;
+                    select_mask_from_status(&status.channels, selector, true)?
+                }
+            };
+            if mask == 0 {
+                println!("没有需要暂停的目标通道。");
+                return Ok(());
+            }
+            dev.stop_channels(mask).await?;
+            println!(
+                "已暂停通道掩码 0x{:03X} 并清空待发队列（状态: Paused）。",
+                mask
+            );
+            Ok(())
+        }
+        Commands::Reset(args) => {
+            let selector = resolve_target_selector(&args.targets)?;
+            let dev = DeviceManager::connect(cli.port.as_deref()).await?;
+            let mask = match selector {
+                TargetSelector::Explicit(m) => m,
+                _ => {
+                    let status = dev.query_status().await?;
+                    select_mask_from_status(&status.channels, selector, false)?
+                }
+            };
+            if mask == 0 {
+                println!("没有匹配的目标通道。");
+                return Ok(());
+            }
+            dev.reset_channels(mask).await?;
+            println!(
+                "已重置通道掩码 0x{:03X} 为 Disabled 且恢复全放行 pass_mask。",
+                mask
+            );
+            Ok(())
+        }
+        Commands::Set(args) => {
+            let (channels, dir, high_speed) = parse_set_tokens(&args.args, args.run)?;
+            let dev = DeviceManager::connect(cli.port.as_deref()).await?;
+            for &ch in &channels {
+                dev.configure_channel(ch, dir, high_speed, args.run).await?;
+                let state_str = if dir == ChannelDirectionCfg::Disabled {
+                    "Disabled"
+                } else if args.run {
+                    "Active"
+                } else {
+                    "Paused"
+                };
+                println!(
+                    "CH{}: state={}, direction={:?}, speed={}",
+                    ch,
+                    state_str,
+                    dir,
+                    if dir == ChannelDirectionCfg::Disabled {
+                        "--"
+                    } else if high_speed {
+                        "100 kbps"
                     } else {
-                        (true, false) // default tx
-                    };
+                        "12.5 kbps"
+                    }
+                );
+            }
+            Ok(())
+        }
+        Commands::Apply(args) => {
+            let parsed = ParsedProfile::from_file(&args.path)?;
+            if let Some(ref desc) = parsed.description {
+                println!("Applying profile '{}' ({:?})...", desc, args.path);
+            } else {
+                println!("Applying profile {:?}...", args.path);
+            }
+            let dev = DeviceManager::connect(cli.port.as_deref()).await?;
+            let run = !args.paused;
+            dev.apply_profile_toml(&parsed, run).await?;
 
-                    dev.configure_channel(args.channel, enable, is_rx, high_speed)
-                        .await?;
+            let mut non_disabled_mask = 0u16;
+            for (ch, entry) in parsed.channels.iter().enumerate() {
+                if entry.direction != ChannelDirectionCfg::Disabled {
+                    non_disabled_mask |= 1u16 << ch;
+                }
+            }
+            if non_disabled_mask == 0 {
+                println!("Profile applied (all 12 channels are Disabled).");
+            } else if run {
+                println!(
+                    "Profile applied and activated (Active mask: 0x{:03X}):",
+                    non_disabled_mask
+                );
+            } else {
+                println!(
+                    "Profile applied in Paused state (mask: 0x{:03X}; run `pico429 run` to activate):",
+                    non_disabled_mask
+                );
+            }
+            for (ch, entry) in parsed.channels.iter().enumerate() {
+                if entry.direction == ChannelDirectionCfg::Tx && !entry.cyclic.is_empty() {
                     println!(
-                        "Configured Channel {}: state={}, direction={}, speed={}",
-                        args.channel,
-                        if enable { "Enabled" } else { "Disabled" },
-                        if !enable {
-                            "--"
-                        } else if is_rx {
-                            "RX"
+                        "  CH{:<2} : TX {} | CyclicTx ({} slots, {:.2}% bus load)",
+                        ch,
+                        if entry.high_speed {
+                            "100 kbps"
                         } else {
-                            "TX"
+                            "12.5 kbps"
                         },
-                        if high_speed { "100 kbps" } else { "12.5 kbps" }
+                        entry.cyclic.len(),
+                        entry.cyclic_util_ppm as f64 / 10_000.0
                     );
-
-                    if args.run {
-                        dev.set_operating_mode(1).await?;
-                        println!("Pico-429 运行模式已自动切换为: OPERATIONAL (0x01)");
-                    }
                 }
-                ConfigCommands::Filter(args) => {
-                    if args.channel >= 12 {
-                        return Err(anyhow!("Channel {} out of range (0..11)", args.channel));
-                    }
-                    if args.clear {
-                        dev.configure_filter(args.channel, 0, 0).await?;
-                        println!(
-                            "Channel {} filter cleared (reset to accept all)",
-                            args.channel
-                        );
-                    } else if let Some(ref allow_str) = args.allow {
-                        let label = u8::from_str_radix(allow_str.trim_start_matches("0o"), 8)?;
-                        dev.configure_filter(args.channel, 1, label).await?;
-                        println!(
-                            "Channel {} whitelist added label 0o{:03o} ({})",
-                            args.channel, label, allow_str
-                        );
-                    } else if let Some(ref block_str) = args.block {
-                        let label = u8::from_str_radix(block_str.trim_start_matches("0o"), 8)?;
-                        dev.configure_filter(args.channel, 2, label).await?;
-                        println!(
-                            "Channel {} blacklist added label 0o{:03o} ({})",
-                            args.channel, label, block_str
-                        );
-                    } else {
-                        return Err(anyhow!(
-                            "Please specify --allow <label>, --block <label>, or --clear"
-                        ));
-                    }
-                }
-                ConfigCommands::Profile { cmd } => match cmd {
-                    ProfileCommands::Apply { path, slot } => {
-                        let parsed = pico429::profile::ParsedProfile::from_file(&path)?;
-                        println!("Loading profile '{}' from {:?}...", parsed.name, path);
-                        dev.apply_profile_toml(&parsed, slot).await?;
-                        println!(
-                            "Profile '{}' applied successfully to Pico-429 hardware (Mode: OPERATIONAL).",
-                            parsed.name
-                        );
-                        if let Some(s) = slot.or(parsed.boot_slot) {
-                            println!("Profile persisted to Flash Slot {}.", s);
-                        }
-                    }
-                    ProfileCommands::List => {
-                        let slots = dev.profile_list().await?;
-                        println!(
-                            "================================================================================"
-                        );
-                        println!(" Pico-429 On-Chip Flash Profiles (4 Slots)");
-                        println!(
-                            "================================================================================"
-                        );
-                        println!(" Slot | Status  | Boot | CRC16  | Name");
-                        println!(
-                            "------+---------+------+--------+-----------------------------------------------"
-                        );
-                        for s in slots {
-                            println!(
-                                " {:<4} | {:<7} | {:<4} | 0x{:04X} | {}",
-                                s.slot,
-                                if s.valid { "VALID" } else { "EMPTY" },
-                                if s.is_boot { "YES" } else { "NO" },
-                                s.crc16,
-                                if s.valid { &s.name } else { "--" }
-                            );
-                        }
-                        println!(
-                            "================================================================================"
-                        );
-                    }
-                    ProfileCommands::Save { slot, name } => {
-                        let profile_name = name.unwrap_or_else(|| format!("Slot_{}", slot));
-                        dev.profile_save(slot, &profile_name).await?;
-                        println!(
-                            "Current hardware configuration saved to Flash Slot {} ('{}').",
-                            slot, profile_name
-                        );
-                    }
-                    ProfileCommands::Load { slot } => {
-                        dev.profile_load(slot).await?;
-                        println!(
-                            "Flash Slot {} loaded and activated (Mode: OPERATIONAL).",
-                            slot
-                        );
-                    }
-                    ProfileCommands::Boot { slot } => {
-                        dev.profile_boot(slot).await?;
-                        println!("Flash Slot {} configured as default boot profile.", slot);
-                    }
-                    ProfileCommands::ClearBoot => {
-                        dev.profile_clear_boot().await?;
-                        println!("Default boot profile cleared.");
-                    }
-                    ProfileCommands::Clear { slot } => {
-                        dev.profile_clear(slot).await?;
-                        println!("Flash Slot {} erased.", slot);
-                    }
-                },
             }
             Ok(())
         }
         Commands::Send(args) => {
-            let dev = DeviceManager::connect(cli.port.as_deref(), ring_buffers, cvt).await?;
-            let label_octal = u8::from_str_radix(args.label.trim_start_matches("0o"), 8)
-                .context("Invalid octal label format (expected 0..377)")?;
-            let data_val = if args.data.starts_with("0x") || args.data.starts_with("0X") {
-                u32::from_str_radix(&args.data[2..], 16)?
-            } else {
-                args.data.parse::<u32>()?
-            };
-
-            let raw_word = arinc429_core::word::encode_word(
-                label_octal,
-                data_val,
-                args.sdi,
-                args.ssm,
-                &args.parity,
-            )
-            .context("Failed to encode ARINC word")?;
-
-            // 检查当前模式，若处于 Config 模式则提示并自动激活
-            let (mode, _) = dev.query_status().await?;
-            if mode == 0 {
-                eprintln!(
-                    "[INFO] 固件处于 CONFIG 静默模式，正在自动切换为 OPERATIONAL 运行模式以使能总线发送..."
-                );
-                dev.set_operating_mode(1).await?;
+            if args.count == 0 {
+                return Err(anyhow!("--count 不能为 0（至少发送 1 个字）"));
             }
+            let channel = parse_channel_id(&args.channel)?;
+            let raw_word = resolve_payload_word(&args.payload)?;
+            let dev = DeviceManager::connect(cli.port.as_deref()).await?;
 
-            dev.send_word(args.channel, raw_word).await?;
-            println!("Transmitted ARINC 429 word on Channel {}:", args.channel);
-            println!("  Raw Word : 0x{:08X}", raw_word);
-            println!("  Label    : {} (0o{:03o})", args.label, label_octal);
-            println!("  SDI      : {}", args.sdi);
-            println!("  Data     : 0x{:05X} ({})", data_val, data_val);
-            println!("  SSM      : {}", args.ssm);
-            println!("  Parity   : {}", args.parity);
+            if args.count == 1 {
+                dev.send_word(channel, raw_word).await?;
+                let word = ArincWord::from_raw(raw_word);
+                println!("Transmitted ARINC 429 word on CH{}:", channel);
+                println!("  Raw Word : 0x{:08X}", raw_word);
+                println!("  Label    : 0o{:03o}", word.label().to_octal());
+                println!("  SDI      : {}", word.sdi());
+                println!("  Data     : 0x{:05X} ({})", word.data(), word.data());
+                println!("  SSM      : {}", word.ssm());
+                println!(
+                    "  Parity   : {}",
+                    if word.is_parity_valid() {
+                        "odd-ok"
+                    } else {
+                        "raw/even"
+                    }
+                );
+            } else {
+                let rate_hz = args.rate.unwrap_or(0);
+                println!(
+                    "Streaming {} words on CH{} (Raw: 0x{:08X}, Rate: {})...",
+                    args.count,
+                    channel,
+                    raw_word,
+                    if rate_hz == 0 {
+                        "line-rate".to_string()
+                    } else {
+                        format!("{} Hz", rate_hz)
+                    }
+                );
+                let words = vec![raw_word; args.count];
+                let start = std::time::Instant::now();
+                let sent = dev.stream_words(channel, &words, rate_hz).await?;
+                let elapsed = start.elapsed();
+
+                println!(
+                    "Stream complete: sent {} words in {:.2}s ({:.1} words/s)",
+                    sent,
+                    elapsed.as_secs_f64(),
+                    sent as f64 / elapsed.as_secs_f64()
+                );
+            }
             Ok(())
         }
-        Commands::Stream(args) => {
-            if args.channel >= 12 {
-                return Err(anyhow!("Channel {} out of range (0..11)", args.channel));
-            }
-            let dev = DeviceManager::connect(cli.port.as_deref(), ring_buffers, cvt).await?;
-            let is_high_speed = match args.speed.to_ascii_lowercase().as_str() {
-                "high" | "100k" | "100" => true,
-                "low" | "12.5k" | "12k5" | "12" => false,
-                other => {
-                    return Err(anyhow!(
-                        "Invalid speed '{}' (expected 'high' or 'low')",
-                        other
-                    ));
-                }
-            };
-            let rate_hz = if is_high_speed { 2778 } else { 347 };
+        Commands::Update(args) => {
+            let channel = parse_channel_id(&args.channel)?;
+            let new_word = resolve_payload_word(&args.payload)?;
+            let dev = DeviceManager::connect(cli.port.as_deref()).await?;
 
-            let raw_word = if args.data.starts_with("0x") || args.data.starts_with("0X") {
-                u32::from_str_radix(&args.data[2..], 16)?
-            } else {
-                args.data.parse::<u32>()?
-            };
+            let old_word = dev.update_cyclic_word(channel, args.slot, new_word).await?;
+            let old_label = ArincWord::from_raw(old_word).label().to_octal();
+            let new_label = ArincWord::from_raw(new_word).label().to_octal();
 
-            let (mode, _) = dev.query_status().await?;
-            if mode == 0 {
-                eprintln!(
-                    "[INFO] 固件处于 CONFIG 静默模式，正在自动切换为 OPERATIONAL 运行模式以使能流传输..."
+            println!(
+                "Updated CH{} cyclic slot {}: 0x{:08X} (0o{:03o}) -> 0x{:08X} (0o{:03o})",
+                channel, args.slot, old_word, old_label, new_word, new_label
+            );
+            if old_label != new_label {
+                println!(
+                    "[WARN] 槽位 {} 的 ARINC Label 发生变化 (0o{:03o} -> 0o{:03o})，请确认未因 TOML 增删条目导致 --slot 下标偏移！",
+                    args.slot, old_label, new_label
                 );
-                dev.set_operating_mode(1).await?;
             }
-            dev.sync_channel_credits(args.channel).await?;
-
-            println!(
-                "Streaming {} words on Channel {} (Raw: 0x{:08X}, Speed: {}, Rate: {} Hz)...",
-                args.count,
-                args.channel,
-                raw_word,
-                if is_high_speed {
-                    "100 kbps"
-                } else {
-                    "12.5 kbps"
-                },
-                rate_hz
-            );
-
-            let words = vec![raw_word; args.count];
-            let start = std::time::Instant::now();
-            let sent = dev.stream_words(args.channel, &words, rate_hz).await?;
-            let elapsed = start.elapsed();
-
-            println!(
-                "Stream complete: sent {} words in {:.2}s ({:.1} words/s)",
-                sent,
-                elapsed.as_secs_f64(),
-                sent as f64 / elapsed.as_secs_f64()
-            );
             Ok(())
         }
         Commands::Listen(args) => {
-            let dev = DeviceManager::connect(cli.port.as_deref(), ring_buffers, cvt).await?;
+            let filter_ch = args.channel.as_deref().map(parse_channel_id).transpose()?;
+            let dev = DeviceManager::connect(cli.port.as_deref()).await?;
             let mut rx_sub = dev.subscribe_frames();
 
             println!(
                 "================================================================================"
             );
-            if let Some(ch) = args.channel {
+            if let Some(ch) = filter_ch {
                 println!(
-                    " ARINC 429 Bus Monitor - Listening on Channel {} (Ctrl+C to exit)",
+                    " ARINC 429 Bus Monitor - Listening on CH{} (Ctrl+C to exit)",
                     ch
                 );
             } else {
@@ -618,10 +757,10 @@ async fn main() -> Result<()> {
                 "================================================================================"
             );
             println!(
-                " TIME (REL)   | CH | Label     | Raw Word   | Data       | SDI | SSM | Parity | Timestamp (us)"
+                " TIME (REL)   | CH   | Label     | Raw Word   | Data       | SDI | SSM | Parity | Timestamp (us)"
             );
             println!(
-                " -------------+----+-----------+------------+------------+-----+-----+--------+---------------"
+                " -------------+------+-----------+------------+------------+-----+-----+--------+---------------"
             );
 
             let mut captured = 0usize;
@@ -640,16 +779,13 @@ async fn main() -> Result<()> {
 
                 match tokio::time::timeout(Duration::from_millis(500), rx_sub.recv()).await {
                     Ok(Ok(frame)) => {
-                        if args
-                            .channel
-                            .is_some_and(|target_ch| frame.channel != target_ch)
-                        {
+                        if filter_ch.is_some_and(|target_ch| frame.channel != target_ch) {
                             continue;
                         }
-                        let word = arinc429_core::word::ArincWord::from_raw(frame.raw_word());
+                        let word = ArincWord::from_raw(frame.raw_word());
                         let rel_sec = start_time.elapsed().as_secs_f64();
                         println!(
-                            " {:>10.3}s | {:02} | {:>3} (0o{:03o}) | 0x{:08X} | 0x{:05X}    |  {}  |  {}  | {}   | {:>13}",
+                            " {:>10.3}s | CH{:<2} | {:>3} (0o{:03o}) | 0x{:08X} | 0x{:05X}    |  {}  |  {}  | {}   | {:>13}",
                             rel_sec,
                             frame.channel,
                             word.label().to_octal(),
@@ -671,33 +807,20 @@ async fn main() -> Result<()> {
                         eprintln!("[WARN] Telemetry listener lagged by {} frames", n);
                     }
                     Ok(Err(_)) => break,
-                    Err(_) => {
-                        // Timeout check tick
-                    }
+                    Err(_) => {}
                 }
             }
             println!("Captured {} frames.", captured);
             Ok(())
         }
         Commands::Bit(args) => {
-            if args.tx >= 12 || args.rx >= 12 {
-                return Err(anyhow!(
-                    "Channel out of range (0..11): tx={}, rx={}",
-                    args.tx,
-                    args.rx
-                ));
+            let tx_ch = parse_channel_id(&args.tx)?;
+            let rx_ch = parse_channel_id(&args.rx)?;
+            if tx_ch == rx_ch {
+                return Err(anyhow!("TX 与 RX 不能为同一通道 (CH{})", tx_ch));
             }
-            let dev = DeviceManager::connect(cli.port.as_deref(), ring_buffers, cvt).await?;
-            let is_high_speed = match args.speed.to_ascii_lowercase().as_str() {
-                "high" | "100k" | "100" => true,
-                "low" | "12.5k" | "12k5" | "12" => false,
-                other => {
-                    return Err(anyhow!(
-                        "Invalid speed '{}' (expected 'high' or 'low')",
-                        other
-                    ));
-                }
-            };
+            let is_high_speed = parse_speed_keyword(&args.speed)?;
+            let dev = DeviceManager::connect(cli.port.as_deref()).await?;
 
             println!(
                 "================================================================================"
@@ -707,16 +830,16 @@ async fn main() -> Result<()> {
                 "================================================================================"
             );
             println!(
-                "  TX Channel : {} (Pin GP{:02}/GP{:02})",
-                args.tx,
-                args.tx * 2,
-                args.tx * 2 + 1
+                "  TX Channel : CH{} (Pin GP{:02}/GP{:02})",
+                tx_ch,
+                tx_ch * 2,
+                tx_ch * 2 + 1
             );
             println!(
-                "  RX Channel : {} (Pin GP{:02}/GP{:02})",
-                args.rx,
-                args.rx * 2,
-                args.rx * 2 + 1
+                "  RX Channel : CH{} (Pin GP{:02}/GP{:02})",
+                rx_ch,
+                rx_ch * 2,
+                rx_ch * 2 + 1
             );
             println!(
                 "  Bus Speed  : {}",
@@ -728,49 +851,67 @@ async fn main() -> Result<()> {
             );
             println!(
                 "  Wiring Note: Ensure GP{:02}->GP{:02} & GP{:02}->GP{:02} are connected with resistors!",
-                args.tx * 2,
-                args.rx * 2,
-                args.tx * 2 + 1,
-                args.rx * 2 + 1
+                tx_ch * 2,
+                rx_ch * 2,
+                tx_ch * 2 + 1,
+                rx_ch * 2 + 1
             );
             println!(
                 "--------------------------------------------------------------------------------"
             );
 
-            // 1. 检查固件运行模式与收发通道方向/速率一致性
-            let (mode, channels) = dev.query_status().await?;
-            if mode == 0
-                || !channels[args.tx as usize].0
-                || channels[args.tx as usize].1
-                || channels[args.tx as usize].2 != is_high_speed
-                || !channels[args.rx as usize].0
-                || !channels[args.rx as usize].1
-                || channels[args.rx as usize].2 != is_high_speed
+            let status = dev.query_status().await?;
+            let tx_info = status.channels[tx_ch as usize];
+            let rx_info = status.channels[rx_ch as usize];
+            if tx_info.state != ChannelState::Active
+                || rx_info.state != ChannelState::Active
+                || tx_info.direction != ChannelDirectionCfg::Tx
+                || rx_info.direction != ChannelDirectionCfg::Rx
+                || tx_info.high_speed != is_high_speed
+                || rx_info.high_speed != is_high_speed
+                || tx_info.is_cyclic
+                || rx_info.is_masked
             {
                 if args.auto_config {
+                    if tx_info.is_cyclic {
+                        println!(
+                            "[INFO] 检测到 CH{} 当前处于 CyclicTx 周期模式，正在重配退回 FreeTx 以执行 BIT...",
+                            tx_ch
+                        );
+                    }
                     println!(
-                        "[INFO] 正在自动预配置: CH{} -> TX, CH{} -> RX ({}), 切换至 OPERATIONAL 运行模式...",
-                        args.tx,
-                        args.rx,
-                        if is_high_speed { "100 kbps" } else { "12.5 kbps" }
+                        "[INFO] 正在自动预配置: CH{} -> TX, CH{} -> RX ({}), 重置 RX 掩码并激活测试对...",
+                        tx_ch,
+                        rx_ch,
+                        if is_high_speed {
+                            "100 kbps"
+                        } else {
+                            "12.5 kbps"
+                        }
                     );
-                    dev.configure_channel(args.tx, true, false, is_high_speed)
+                    dev.configure_channel(tx_ch, ChannelDirectionCfg::Tx, is_high_speed, false)
                         .await?;
-                    dev.configure_channel(args.rx, true, true, is_high_speed)
+                    dev.configure_channel(rx_ch, ChannelDirectionCfg::Rx, is_high_speed, false)
                         .await?;
-                    dev.set_operating_mode(1).await?;
+                    dev.reset_pass_mask(rx_ch).await?;
+                    dev.run_channels((1u16 << tx_ch) | (1u16 << rx_ch)).await?;
                     tokio::time::sleep(Duration::from_millis(50)).await;
+                } else if tx_info.is_cyclic {
+                    return Err(anyhow!(
+                        "测试发送通道 CH{} 当前处于 CyclicTx 模式，请启用 '--auto-config' 或先执行 `pico429 reset CH{}`",
+                        tx_ch,
+                        tx_ch
+                    ));
                 } else {
                     return Err(anyhow!(
-                        "设备处于 CONFIG 模式或通道方向/速率未就绪。请配置通道并切换至 'pico429 config mode run'，或启用 '--auto-config'。"
+                        "测试通道对未就绪（需 CH{} 为 Active FreeTx 且 CH{} 为全放行 Active RX），或启用 '--auto-config'",
+                        tx_ch,
+                        rx_ch
                     ));
                 }
             }
 
-            // 2. 订阅 RX 通道接收流
             let mut rx_sub = dev.subscribe_frames();
-
-            // 3. 逐项测试 8 组基准航电字向量
             println!("Phase 1: 8 组标准航电基准向量精准回环验证 (Vector Verification)");
             let mut matched_count = 0usize;
             let mut total_rtt_ms = 0.0f64;
@@ -778,20 +919,18 @@ async fn main() -> Result<()> {
             for (idx, &(lbl, _sdi, _data, _ssm, expected_raw, desc)) in
                 BIT_VECTORS.iter().enumerate()
             {
-                // 清理旧积压
                 while rx_sub.try_recv().is_ok() {}
-
                 let t0 = std::time::Instant::now();
-                dev.send_word(args.tx, expected_raw).await?;
+                dev.send_word(tx_ch, expected_raw).await?;
 
                 let mut matched = false;
                 let mut captured_raw = 0u32;
                 let wait_timeout = Duration::from_millis(1000);
 
-                if let Ok(frame) = tokio::time::timeout(wait_timeout, async {
+                if let Ok(Some(frame)) = tokio::time::timeout(wait_timeout, async {
                     loop {
                         match rx_sub.recv().await {
-                            Ok(f) if f.channel == args.rx => return Some(f),
+                            Ok(f) if f.channel == rx_ch => return Some(f),
                             Ok(_) => {}
                             Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
                             Err(tokio::sync::broadcast::error::RecvError::Closed) => return None,
@@ -799,7 +938,6 @@ async fn main() -> Result<()> {
                     }
                 })
                 .await
-                    && let Some(frame) = frame
                 {
                     captured_raw = frame.raw_word();
                     if captured_raw == expected_raw {
@@ -833,10 +971,9 @@ async fn main() -> Result<()> {
                 }
             }
 
-            // 4. 若请求总数大于 8，则进行批量流回环自测 (并发订阅避免 broadcast(2048) 溢出)
             if args.count > 8 {
                 let bulk_count = (args.count - 8) as usize;
-                let bulk_rate = if is_high_speed { 2778 } else { 347 };
+                let bulk_rate = ArincSpeed::from_high_speed(is_high_speed).line_rate_hz();
                 let drain_timeout = if is_high_speed {
                     Duration::from_millis(500)
                 } else {
@@ -851,81 +988,26 @@ async fn main() -> Result<()> {
                 let test_label = 0o270;
                 let mut words = Vec::with_capacity(bulk_count);
                 for i in 0..bulk_count {
-                    let raw = arinc429_core::word::encode_word(
-                        test_label,
-                        (i as u32) & 0x7FFFF,
-                        0,
-                        0,
-                        "odd",
-                    )?;
-                    words.push(raw);
+                    words.push(encode_word(test_label, (i as u32) & 0x7FFFF, 0, 0, "odd")?);
                 }
 
-                while rx_sub.try_recv().is_ok() {}
-                let rx_ch = args.rx;
-                let tx_done = Arc::new(tokio::sync::Notify::new());
-                let tx_done_rx = tx_done.clone();
-
-                let collector = tokio::spawn(async move {
-                    let mut received = Vec::with_capacity(bulk_count);
-                    let mut parity_ok = 0usize;
-                    let mut lagged = 0usize;
-                    let mut tx_finished = false;
-
-                    while received.len() < bulk_count {
-                        let wait_dur = if tx_finished {
-                            drain_timeout
-                        } else {
-                            Duration::from_secs(30)
-                        };
-                        tokio::select! {
-                            _ = tx_done_rx.notified(), if !tx_finished => {
-                                tx_finished = true;
-                            }
-                            res = tokio::time::timeout(wait_dur, rx_sub.recv()) => {
-                                match res {
-                                    Ok(Ok(frame)) => {
-                                        if frame.channel == rx_ch {
-                                            let raw = frame.raw_word();
-                                            if arinc429_core::word::ArincWord::from_raw(raw).is_parity_valid() {
-                                                parity_ok += 1;
-                                            }
-                                            received.push(raw);
-                                        }
-                                    }
-                                    Ok(Err(tokio::sync::broadcast::error::RecvError::Lagged(n))) => {
-                                        lagged += n as usize;
-                                    }
-                                    Ok(Err(_)) | Err(_) => break,
-                                }
-                            }
-                        }
-                    }
-                    (received, parity_ok, lagged)
-                });
-
-                let start = std::time::Instant::now();
-                dev.stream_words(args.tx, &words, bulk_rate).await?;
-                tx_done.notify_one();
-
-                let (received, parity_ok, lagged) = collector.await?;
-                let elapsed = start.elapsed();
-                let exact_matches = words
-                    .iter()
-                    .zip(received.iter())
-                    .filter(|(exp, act)| exp == act)
-                    .count();
+                let report = dev
+                    .run_loopback_bulk_stream(tx_ch, rx_ch, &words, bulk_rate, drain_timeout)
+                    .await?;
                 println!(
                     "  Bulk Stream: Sent {}, Received {}, Exact Match {}, Parity OK {}, Lagged {} in {:.2}s ({:.1} words/s)",
                     bulk_count,
-                    received.len(),
-                    exact_matches,
-                    parity_ok,
-                    lagged,
-                    elapsed.as_secs_f64(),
-                    received.len() as f64 / elapsed.as_secs_f64()
+                    report.received_len,
+                    report.exact_matches,
+                    report.parity_ok,
+                    report.lagged,
+                    report.elapsed.as_secs_f64(),
+                    report.received_len as f64 / report.elapsed.as_secs_f64()
                 );
-                if lagged == 0 && exact_matches == bulk_count && parity_ok == bulk_count {
+                if report.lagged == 0
+                    && report.exact_matches == bulk_count
+                    && report.parity_ok == bulk_count
+                {
                     matched_count += bulk_count;
                 }
             }
@@ -964,5 +1046,157 @@ async fn main() -> Result<()> {
                 ))
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn s(list: &[&str]) -> Vec<String> {
+        list.iter().map(|v| (*v).to_string()).collect()
+    }
+
+    #[test]
+    fn test_resolve_target_selector_contracts() {
+        assert_eq!(resolve_target_selector(&[]).unwrap(), TargetSelector::All);
+        assert_eq!(
+            resolve_target_selector(&s(&["TX"])).unwrap(),
+            TargetSelector::Role(RoleFilter::Tx)
+        );
+        assert_eq!(
+            resolve_target_selector(&s(&["rx"])).unwrap(),
+            TargetSelector::Role(RoleFilter::Rx)
+        );
+        assert_eq!(
+            resolve_target_selector(&s(&["ch0", "CH0", "CH11"])).unwrap(),
+            TargetSelector::Explicit((1 << 0) | (1 << 11))
+        );
+
+        assert!(resolve_target_selector(&s(&["tx", "rx"])).is_err());
+        assert!(resolve_target_selector(&s(&["tx", "CH0"])).is_err());
+        assert!(resolve_target_selector(&s(&["CH0", "rx"])).is_err());
+        assert!(resolve_target_selector(&s(&["0"])).is_err());
+        assert!(resolve_target_selector(&s(&["CH12"])).is_err());
+    }
+
+    #[test]
+    fn test_parse_set_tokens_contracts() {
+        let (chs, dir, hs) = parse_set_tokens(&s(&["ch0", "CH2", "tx", "low"]), false).unwrap();
+        assert_eq!(chs, vec![0, 2]);
+        assert_eq!(dir, ChannelDirectionCfg::Tx);
+        assert!(!hs);
+
+        let (chs2, dir2, hs2) = parse_set_tokens(&s(&["CH1", "rx"]), true).unwrap();
+        assert_eq!(chs2, vec![1]);
+        assert_eq!(dir2, ChannelDirectionCfg::Rx);
+        assert!(hs2);
+
+        let (chs3, dir3, _) = parse_set_tokens(&s(&["CH3", "CH3", "disabled"]), false).unwrap();
+        assert_eq!(chs3, vec![3]);
+        assert_eq!(dir3, ChannelDirectionCfg::Disabled);
+
+        // disabled 与 --run 或速率冲突
+        assert!(parse_set_tokens(&s(&["CH0", "disabled"]), true).is_err());
+        assert!(parse_set_tokens(&s(&["CH0", "disabled", "high"]), false).is_err());
+        // 纯数字或无方向
+        assert!(parse_set_tokens(&s(&["0", "tx"]), false).is_err());
+        assert!(parse_set_tokens(&s(&["CH0"]), false).is_err());
+    }
+
+    #[test]
+    fn test_apply_send_and_update_cli_contracts() {
+        let parsed =
+            Cli::try_parse_from(["pico429", "apply", "profiles/cyclic_bench.toml"]).unwrap();
+        match parsed.command {
+            Commands::Apply(a) => assert!(!a.paused),
+            other => panic!("unexpected command: {:?}", other),
+        }
+        let parsed_paused =
+            Cli::try_parse_from(["pico429", "apply", "profiles/cyclic_bench.toml", "--paused"])
+                .unwrap();
+        match parsed_paused.command {
+            Commands::Apply(a) => assert!(a.paused),
+            other => panic!("unexpected command: {:?}", other),
+        }
+
+        // Legacy `profile` and `stream` commands are removed
+        assert!(Cli::try_parse_from(["pico429", "profile", "status"]).is_err());
+        assert!(Cli::try_parse_from(["pico429", "stream", "-c", "CH0"]).is_err());
+
+        // `send` supports both `--raw` and semantic args, with strict mutual exclusion and no `--speed`
+        let send_raw = Cli::try_parse_from([
+            "pico429",
+            "send",
+            "-c",
+            "CH0",
+            "--raw",
+            "0xE048D013",
+            "-n",
+            "100",
+        ])
+        .unwrap();
+        match send_raw.command {
+            Commands::Send(s) => {
+                assert_eq!(s.count, 100);
+                assert_eq!(resolve_payload_word(&s.payload).unwrap(), 0xE048_D013);
+            }
+            other => panic!("unexpected command: {:?}", other),
+        }
+        assert!(
+            Cli::try_parse_from([
+                "pico429",
+                "send",
+                "-c",
+                "CH0",
+                "--raw",
+                "0xE048D013",
+                "--parity",
+                "odd"
+            ])
+            .is_err()
+        );
+        assert!(
+            Cli::try_parse_from([
+                "pico429",
+                "send",
+                "-c",
+                "CH0",
+                "--raw",
+                "0xE048D013",
+                "--speed",
+                "high"
+            ])
+            .is_err()
+        );
+        assert!(Cli::try_parse_from(["pico429", "send", "-c", "CH0"]).is_err());
+
+        // `update` validates slot range 0..127 and payload exclusivity
+        assert!(
+            Cli::try_parse_from([
+                "pico429",
+                "update",
+                "-c",
+                "CH0",
+                "--slot",
+                "0",
+                "--raw",
+                "0xE048D013"
+            ])
+            .is_ok()
+        );
+        assert!(
+            Cli::try_parse_from([
+                "pico429",
+                "update",
+                "-c",
+                "CH0",
+                "--slot",
+                "128",
+                "--raw",
+                "0xE048D013"
+            ])
+            .is_err()
+        );
     }
 }
